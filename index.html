@@ -1818,6 +1818,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   }
   function createBot({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null }) {
     let state = load(storage) || { cfg: { ...DEFAULT_BOT }, enabled: false, acct: newAccount(DEFAULT_BOT.startBalance), lastTime: null, log: [] };
+    if (!Array.isArray(state.alerts)) state.alerts = [];
     let bars = [];
     let unsub = null, status = "stopped", error = null;
     const listeners = /* @__PURE__ */ new Set();
@@ -1846,6 +1847,18 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const note = (text, time) => {
       state.log.push({ time: time ?? provider.now(), text });
     };
+    const alert = (ev, time) => {
+      const text = describe(ev);
+      note(text, time);
+      state.alerts.push({
+        time: time ?? provider.now(),
+        text,
+        kind: ev.type,
+        side: ev.type === "entry" ? ev.position.dir > 0 ? "long" : "short" : ev.trade?.side,
+        pnl: ev.trade?.pnl ?? null
+      });
+      if (state.alerts.length > 20) state.alerts = state.alerts.slice(-20);
+    };
     function describe(ev) {
       const s = sym();
       const p = (x) => x.toFixed(s.decimals);
@@ -1863,7 +1876,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const ind = indicatorsFor(tb);
       let n = 0;
       for (let i = start2; i < tb.length; i++) {
-        for (const ev of stepBar(state.acct, s, tb, i, ind, state.cfg, q)) note(describe(ev), tb[i].time);
+        for (const ev of stepBar(state.acct, s, tb, i, ind, state.cfg, q)) alert(ev, tb[i].time);
         state.lastTime = tb[i].time;
         n++;
       }
@@ -1879,7 +1892,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       } else return;
       if (state.acct.position && isMarketOpen(sym().assetClass, bar.time) && checkStop(state.acct, sym(), bar, q2usd())) {
         const t = state.acct.trades[state.acct.trades.length - 1];
-        note(describe({ type: "stop", trade: t }), bar.time);
+        alert({ type: "stop", trade: t }, bar.time);
       }
       save();
       emit();
@@ -1934,6 +1947,17 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       },
       get log() {
         return state.log.slice();
+      },
+      /** Trade events not yet seen (oldest first). */
+      get alerts() {
+        return state.alerts.slice();
+      },
+      markSeen() {
+        if (state.alerts.length) {
+          state.alerts = [];
+          save();
+          emit();
+        }
       },
       get trades() {
         return state.acct.trades.slice();
@@ -2013,7 +2037,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       },
       reset() {
         stopFeed();
-        state = { cfg: { ...state.cfg }, enabled: false, acct: newAccount(state.cfg.startBalance), lastTime: null, log: [] };
+        state = { cfg: { ...state.cfg }, enabled: false, acct: newAccount(state.cfg.startBalance), lastTime: null, log: [], alerts: [] };
         status = "stopped";
         save();
         emit();
@@ -2034,7 +2058,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var tone = (x) => x > 0 ? "text-up" : x < 0 ? "text-down" : "text-fg";
   var when = (t) => new Date(t * 1e3).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   var day = (t) => new Date(t * 1e3).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-  function createBotPanel({ bot, provider, view, button }) {
+  function createBotPanel({ bot, provider, view, button, statusRoot }) {
     const wrap = document.createElement("div");
     wrap.id = "bot-dialog";
     wrap.className = "fixed inset-0 z-[60] flex justify-end bg-black/60";
@@ -2283,6 +2307,67 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       } catch {
       }
     }
+    const badge = (id) => `<span id="${id}" class="hidden absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-down text-white text-[11px] font-bold leading-[18px] text-center"></span>`;
+    if (button) {
+      button.insertAdjacentHTML("beforeend", badge("bot-badge"));
+    }
+    let sbBtn = null;
+    if (statusRoot) {
+      const feed = statusRoot.querySelector("#sb-feed");
+      feed?.insertAdjacentHTML("afterend", `
+      <button id="sb-bot" class="relative flex items-center gap-1 whitespace-nowrap h-6 px-1.5 rounded hover:bg-ink-800 hover:text-fg" title="Demo bot">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2.5" y="5" width="11" height="8" rx="2"/><path d="M8 2.2V5M5.5 8.6h.01M10.5 8.6h.01" stroke-linecap="round" stroke-width="1.9"/></svg>
+        <span id="sb-bot-text">Bot</span>${badge("sb-bot-badge")}
+      </button>`);
+      sbBtn = statusRoot.querySelector("#sb-bot");
+      sbBtn?.addEventListener("click", () => open());
+    }
+    const toast = document.createElement("div");
+    toast.id = "bot-toast";
+    toast.className = "fixed z-[55] left-1/2 -translate-x-1/2 w-[min(520px,calc(100vw-24px))] rounded-xl border border-ink-600 bg-ink-850 shadow-2xl";
+    toast.style.top = "calc(env(safe-area-inset-top, 0px) + 56px)";
+    toast.hidden = true;
+    toast.setAttribute("role", "status");
+    toast.innerHTML = `
+    <div class="flex items-start gap-3 p-3">
+      <span id="bt-icon" class="mt-0.5 grid place-items-center w-8 h-8 rounded-full shrink-0 text-white font-bold"></span>
+      <div class="flex-1 min-w-0">
+        <p class="text-[12px] text-dim">Demo bot</p>
+        <p id="bt-text" class="text-fg text-[14px] leading-snug"></p>
+        <p id="bt-more" class="text-[12px] text-mute mt-0.5"></p>
+      </div>
+      <button id="bt-view" class="h-9 px-3 rounded-md bg-accent text-white text-[13px] font-semibold shrink-0">View</button>
+      <button id="bt-x" class="grid place-items-center w-9 h-9 -mr-1 rounded-md text-mute hover:text-fg hover:bg-ink-700 shrink-0" aria-label="Dismiss">
+        <svg width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
+      </button>
+    </div>`;
+    document.body.appendChild(toast);
+    toast.querySelector("#bt-view").addEventListener("click", () => open());
+    toast.querySelector("#bt-x").addEventListener("click", () => bot.markSeen());
+    function renderAlerts() {
+      const al = bot.alerts, n = al.length;
+      for (const el of [document.getElementById("bot-badge"), document.getElementById("sb-bot-badge")]) {
+        if (!el) continue;
+        el.textContent = n > 9 ? "9+" : String(n);
+        el.classList.toggle("hidden", !n);
+      }
+      const sbText = document.getElementById("sb-bot-text");
+      if (sbText) sbText.textContent = bot.position ? `Bot \xB7 ${bot.position.dir > 0 ? "long" : "short"}` : bot.enabled ? "Bot \xB7 on" : "Bot";
+      document.documentElement.dataset.botAlerts = String(n);
+      document.title = (n ? `(${n}) ` : "") + document.title.replace(/^\(\d+\) /, "");
+      if (!n || !wrap.hidden) {
+        toast.hidden = true;
+        return;
+      }
+      const last = al[n - 1];
+      const icon = toast.querySelector("#bt-icon");
+      const isEntry = last.kind === "entry";
+      icon.textContent = isEntry ? last.side === "long" ? "\u2191" : "\u2193" : "\u2713";
+      icon.className = `mt-0.5 grid place-items-center w-8 h-8 rounded-full shrink-0 text-white font-bold ${isEntry ? last.side === "long" ? "bg-up" : "bg-down" : last.pnl >= 0 ? "bg-up" : "bg-down"}`;
+      toast.querySelector("#bt-text").textContent = last.text;
+      toast.querySelector("#bt-more").textContent = `${when(last.time)}${n > 1 ? ` \xB7 ${n - 1} more since you last looked` : ""}`;
+      toast.hidden = false;
+    }
     $("#bot-toggle").addEventListener("click", () => bot.setEnabled(!bot.enabled));
     selSym.addEventListener("change", () => bot.configure({ symbol: selSym.value }));
     selTf.addEventListener("change", () => bot.configure({ tf: selTf.value }));
@@ -2302,6 +2387,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       lastFocus = document.activeElement;
       wrap.hidden = false;
       render();
+      const n = bot.alerts.length;
+      if (n) [...$("#bot-log").children].slice(0, n).forEach((li) => li.classList.add("bg-accent/15", "rounded", "px-1", "-mx-1"));
+      bot.markSeen();
+      renderAlerts();
       $("#bot-toggle").focus();
     }
     function close() {
@@ -2323,6 +2412,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     bot.onChange(() => {
       if (!wrap.hidden) render();
       markers();
+      renderAlerts();
       button?.classList.toggle("bot-on", bot.enabled);
     });
     view.on("data", markers);
@@ -2331,6 +2421,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     });
     button?.addEventListener("click", open);
     button?.classList.toggle("bot-on", bot.enabled);
+    renderAlerts();
     return { open, close, isOpen: () => !wrap.hidden };
   }
 
@@ -2702,7 +2793,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         renderStatus();
       }
       last = q;
-      document.title = `${sym.display} ${fmtPrice(sym, q.price)} ${fmtPct(q.changePct)} \xB7 Meridian`;
+      const n = +(document.documentElement.dataset.botAlerts || 0);
+      document.title = `${n ? `(${n}) ` : ""}${sym.display} ${fmtPrice(sym, q.price)} ${fmtPct(q.changePct)} \xB7 Meridian`;
     }
     function renderStatus() {
       if (!sym) return;
@@ -3992,7 +4084,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const positionTool = createPositionTool({ view: chartView, store, provider, root: document.getElementById("chart-root") });
     await chartView.ready;
     const bot = createBot({ provider });
-    const botPanel = createBotPanel({ bot, provider, view: chartView, button: document.getElementById("btn-bot") });
+    const botPanel = createBotPanel({ bot, provider, view: chartView, button: document.getElementById("btn-bot"), statusRoot: document.getElementById("statusbar") });
     bot.resume();
     store.subscribe((s, prev) => {
       if (s.demoMode !== prev.demoMode) provider.setIgnoreMarketHours(s.demoMode);
