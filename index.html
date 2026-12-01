@@ -1807,17 +1807,21 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 
   // js/bot/bot.js
   var KEY = "meridian.bot.v1";
+  var LIST_KEY = "meridian.bots.v1";
   var MAX_TRADES = 500;
-  function load(storage) {
+  var MAX_BOTS = 4;
+  var keyFor = (id) => id === "main" ? KEY : `${KEY}.${id}`;
+  function load(storage, key) {
     try {
-      const s = JSON.parse(storage?.getItem(KEY) || "null");
+      const s = JSON.parse(storage?.getItem(key) || "null");
       if (s && s.acct && s.cfg) return s;
     } catch {
     }
     return null;
   }
-  function createBot({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null }) {
-    let state = load(storage) || { cfg: { ...DEFAULT_BOT }, enabled: false, acct: newAccount(DEFAULT_BOT.startBalance), lastTime: null, log: [] };
+  function createBot({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null, id = "main", cfg = null }) {
+    const KEY3 = keyFor(id);
+    let state = load(storage, KEY3) || { cfg: { ...DEFAULT_BOT, ...cfg || {} }, enabled: false, acct: newAccount(DEFAULT_BOT.startBalance), lastTime: null, log: [] };
     if (!Array.isArray(state.alerts)) state.alerts = [];
     let bars = [];
     let unsub = null, status = "stopped", error = null;
@@ -1826,7 +1830,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       if (state.acct.trades.length > MAX_TRADES) state.acct.trades = state.acct.trades.slice(-MAX_TRADES);
       if (state.log.length > 50) state.log = state.log.slice(-50);
       try {
-        storage?.setItem(KEY, JSON.stringify(state));
+        storage?.setItem(KEY3, JSON.stringify(state));
       } catch {
       }
     };
@@ -1834,14 +1838,14 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       for (const fn of listeners) fn();
     };
     const sym = () => provider.getSymbol(state.cfg.symbol);
-    const priceOf = (id) => {
+    const priceOf = (id2) => {
       let p;
       try {
-        p = provider.getQuote(id)?.price;
+        p = provider.getQuote(id2)?.price;
       } catch {
         p = void 0;
       }
-      return p ?? (id === state.cfg.symbol ? bars[bars.length - 1]?.close : void 0);
+      return p ?? (id2 === state.cfg.symbol ? bars[bars.length - 1]?.close : void 0);
     };
     const q2usd = () => quoteToUSD(sym(), priceOf);
     const note = (text, time) => {
@@ -1854,6 +1858,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         time: time ?? provider.now(),
         text,
         kind: ev.type,
+        symbol: state.cfg.symbol,
         side: ev.type === "entry" ? ev.position.dir > 0 ? "long" : "short" : ev.trade?.side,
         pnl: ev.trade?.pnl ?? null
       });
@@ -1932,9 +1937,15 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       unsub?.();
       unsub = null;
     }
+    if (cfg && !load(storage, KEY3)) save();
     const api = {
+      id,
       get cfg() {
         return { ...state.cfg };
+      },
+      /** Short name, e.g. "XAU/USD · 4H". */
+      get label() {
+        return `${sym().display} \xB7 ${provider.listTimeframes().find((t) => t.id === state.cfg.tf)?.label ?? state.cfg.tf}`;
       },
       get enabled() {
         return state.enabled;
@@ -2045,9 +2056,85 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       /** Resume after a page load if it was running. */
       resume() {
         if (state.enabled) start();
+      },
+      /** Stop and delete this bot's saved data. */
+      destroy() {
+        stopFeed();
+        try {
+          storage?.removeItem?.(KEY3);
+        } catch {
+        }
+        listeners.clear();
       }
     };
     return api;
+  }
+  function createBots({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null }) {
+    let ids;
+    try {
+      ids = JSON.parse(storage?.getItem(LIST_KEY) || "null");
+    } catch {
+      ids = null;
+    }
+    const fresh = !Array.isArray(ids) || !ids.length;
+    if (fresh) ids = ["main"];
+    const bots = ids.map((id) => createBot({ provider, storage, id }));
+    const listeners = /* @__PURE__ */ new Set();
+    const emit = () => {
+      for (const fn of listeners) fn();
+    };
+    const saveList = () => {
+      try {
+        storage?.setItem(LIST_KEY, JSON.stringify(bots.map((b) => b.id)));
+      } catch {
+      }
+    };
+    const watch = (b) => b.onChange(emit);
+    bots.forEach(watch);
+    const mgr = {
+      list: () => bots.slice(),
+      get: (id) => bots.find((b) => b.id === id) || null,
+      canAdd: () => bots.length < MAX_BOTS,
+      add(cfg) {
+        if (bots.length >= MAX_BOTS) return null;
+        let id;
+        do {
+          id = `b${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+        } while (bots.some((x) => x.id === id));
+        const b = createBot({ provider, storage, id, cfg });
+        bots.push(b);
+        watch(b);
+        saveList();
+        emit();
+        return b;
+      },
+      remove(id) {
+        const i = bots.findIndex((b) => b.id === id);
+        if (i <= 0) return false;
+        bots[i].destroy();
+        bots.splice(i, 1);
+        saveList();
+        emit();
+        return true;
+      },
+      /** Unseen trade alerts from every bot, oldest first, each with its bot. */
+      alerts: () => bots.flatMap((b) => b.alerts.map((a) => ({ ...a, botId: b.id, botLabel: b.label }))).sort((a, b) => a.time - b.time),
+      markAllSeen() {
+        for (const b of bots) b.markSeen();
+      },
+      onChange(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      resume() {
+        for (const b of bots) b.resume();
+      }
+    };
+    if (fresh) {
+      saveList();
+      mgr.add({ symbol: "EURUSD", tf: "4h" });
+    }
+    return mgr;
   }
 
   // js/ui/botPanel.js
@@ -2058,7 +2145,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var tone = (x) => x > 0 ? "text-up" : x < 0 ? "text-down" : "text-fg";
   var when = (t) => new Date(t * 1e3).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   var day = (t) => new Date(t * 1e3).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-  function createBotPanel({ bot, provider, view, button, statusRoot }) {
+  function createBotPanel({ bots, provider, view, button, statusRoot }) {
+    let bot = bots.list()[0];
     const wrap = document.createElement("div");
     wrap.id = "bot-dialog";
     wrap.className = "fixed inset-0 z-[60] flex justify-end bg-black/60";
@@ -2077,6 +2165,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>
         </button>
       </div>
+
+      <nav id="bot-tabs" class="flex gap-2 px-5 pt-4 overflow-x-auto thin-scroll" aria-label="Your bots"></nav>
 
       <section class="px-5 pt-4">
         <div class="flex items-center gap-3">
@@ -2135,6 +2225,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
 
       <section class="px-5 pt-6 pb-8">
         <button id="bot-reset" class="h-10 px-3 rounded-md text-down hover:bg-down/10 text-[13px]">Reset demo account to $10,000</button>
+        <button id="bot-remove" class="h-10 px-3 rounded-md text-mute hover:text-down hover:bg-down/10 text-[13px]">Remove this bot</button>
         <p class="mt-4 text-[12px] text-dim leading-relaxed">This is a learning tool, not advice. Results on past data and in a demo account don't predict real results: real trading adds slippage, wider spreads at news times and emotions. The bot only runs while Meridian is open; when you reopen it, it catches up on the bars it missed.</p>
       </section>
     </div>`;
@@ -2144,7 +2235,36 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     selSym.innerHTML = provider.listSymbols().map((s) => `<option value="${esc(s.id)}">${esc(s.display)}</option>`).join("");
     selTf.innerHTML = provider.listTimeframes().map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("");
     let lastFocus = null, resetArmed = false;
+    function renderTabs() {
+      const tabs = $("#bot-tabs");
+      tabs.innerHTML = bots.list().map((b) => {
+        const on = b === bot;
+        const dot = b.status === "error" ? "bg-down" : b.enabled ? "bg-up" : "bg-dim";
+        const pos = b.position ? ` \xB7 ${b.position.dir > 0 ? "long" : "short"}` : "";
+        const n = b.alerts.length;
+        return `<button data-bot="${esc(b.id)}" class="relative flex items-center gap-2 h-10 px-3 rounded-lg border whitespace-nowrap text-[13px] ${on ? "border-accent bg-accent/15 text-fg" : "border-ink-600 text-mute hover:text-fg"}" aria-pressed="${on}">
+        <span class="w-2 h-2 rounded-full ${dot}"></span>${esc(b.label)}${esc(pos)}${n ? ' <span class="text-down font-bold">\u2022</span>' : ""}</button>`;
+      }).join("") + (bots.canAdd() ? `<button id="bot-add" class="flex items-center h-10 px-3 rounded-lg border border-dashed border-ink-600 text-mute hover:text-fg whitespace-nowrap text-[13px]">+ Add bot</button>` : "");
+      tabs.querySelectorAll("[data-bot]").forEach((el) => el.addEventListener("click", () => {
+        bot = bots.get(el.dataset.bot) || bot;
+        resetArmed = false;
+        $("#bot-bt-out").innerHTML = "";
+        render();
+      }));
+      tabs.querySelector("#bot-add")?.addEventListener("click", () => {
+        const used = new Set(bots.list().map((b2) => b2.cfg.symbol));
+        const next = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "XAUUSD"].find((id) => !used.has(id)) || "EURUSD";
+        const b = bots.add({ symbol: next, tf: "4h" });
+        if (b) {
+          bot = b;
+          $("#bot-bt-out").innerHTML = "";
+          render();
+        }
+      });
+      $("#bot-remove").hidden = bot === bots.list()[0];
+    }
     function render() {
+      renderTabs();
       const cfg = bot.cfg, sym = provider.getSymbol(cfg.symbol), a = bot.account(), st = a.stats;
       const running = bot.enabled;
       const dot = $("#bot-dot");
@@ -2174,7 +2294,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       op.textContent = bot.position ? money(a.openPnl, true) : "\u2014";
       op.className = `num text-[16px] font-semibold ${tone(bot.position ? a.openPnl : 0)}`;
       $("#bot-eq").textContent = money(a.equity);
-      $("#bot-stats").textContent = st.count ? `${st.count} closed trade${st.count === 1 ? "" : "s"} \xB7 ${(st.winRate * 100).toFixed(0)}% won \xB7 profit factor ${Number.isFinite(st.profitFactor) ? st.profitFactor.toFixed(2) : "\u221E"} \xB7 worst drop ${st.maxDrawdownPct.toFixed(1)}%` : "No closed trades yet. Crossovers are rare, so on 15m the first trade can take hours or days.";
+      $("#bot-stats").textContent = st.count ? `${st.count} closed trade${st.count === 1 ? "" : "s"} \xB7 ${(st.winRate * 100).toFixed(0)}% won \xB7 profit factor ${Number.isFinite(st.profitFactor) ? st.profitFactor.toFixed(2) : "\u221E"} \xB7 worst drop ${st.maxDrawdownPct.toFixed(1)}%` : `No closed trades yet. Crossovers are rare: on ${provider.listTimeframes().find((t) => t.id === cfg.tf)?.label ?? cfg.tf} the first trade can take ${cfg.tf === "4h" ? "days or weeks" : cfg.tf === "1h" ? "a day or more" : "hours or days"}.`;
       const p = bot.position;
       $("#bot-pos").innerHTML = p ? `
       <div class="p-3 rounded-lg border ${p.dir > 0 ? "border-up/50 bg-up/10" : "border-down/50 bg-down/10"}">
@@ -2262,9 +2382,12 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       new ResizeObserver(draw).observe(svg);
     }
     function markers() {
-      const cfg = bot.cfg;
-      if (!view.symbol || view.symbol.id !== cfg.symbol || view.timeframe !== cfg.tf || !view.bars.length) {
-        view.candles.setMarkers([]);
+      const mine = bots.list().filter((b) => view.symbol && b.cfg.symbol === view.symbol.id && b.cfg.tf === view.timeframe);
+      if (!mine.length || !view.bars.length) {
+        try {
+          view.candles.setMarkers([]);
+        } catch {
+        }
         return;
       }
       const bars = view.bars, disp = view.dispTimes;
@@ -2279,8 +2402,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         return lo;
       };
       const out = [];
-      const items = bot.trades.slice(-200);
-      if (bot.position) items.push({ side: bot.position.dir > 0 ? "long" : "short", entryTime: bot.position.entryTime, open: true });
+      const items = [];
+      for (const b of mine) {
+        items.push(...b.trades.slice(-200));
+        if (b.position) items.push({ side: b.position.dir > 0 ? "long" : "short", entryTime: b.position.entryTime, open: true });
+      }
       for (const t of items) {
         const i = at(t.entryTime);
         if (i >= 0) out.push({
@@ -2343,16 +2469,19 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     </div>`;
     document.body.appendChild(toast);
     toast.querySelector("#bt-view").addEventListener("click", () => open());
-    toast.querySelector("#bt-x").addEventListener("click", () => bot.markSeen());
+    toast.querySelector("#bt-x").addEventListener("click", () => bots.markAllSeen());
     function renderAlerts() {
-      const al = bot.alerts, n = al.length;
+      const al = bots.alerts(), n = al.length;
       for (const el of [document.getElementById("bot-badge"), document.getElementById("sb-bot-badge")]) {
         if (!el) continue;
         el.textContent = n > 9 ? "9+" : String(n);
         el.classList.toggle("hidden", !n);
       }
       const sbText = document.getElementById("sb-bot-text");
-      if (sbText) sbText.textContent = bot.position ? `Bot \xB7 ${bot.position.dir > 0 ? "long" : "short"}` : bot.enabled ? "Bot \xB7 on" : "Bot";
+      if (sbText) {
+        const all = bots.list(), on = all.filter((b) => b.enabled).length, open2 = all.filter((b) => b.position).length;
+        sbText.textContent = all.length === 1 ? all[0].position ? `Bot \xB7 ${all[0].position.dir > 0 ? "long" : "short"}` : all[0].enabled ? "Bot \xB7 on" : "Bot" : `Bots \xB7 ${on} on${open2 ? ` \xB7 ${open2} in trade` : ""}`;
+      }
       document.documentElement.dataset.botAlerts = String(n);
       document.title = (n ? `(${n}) ` : "") + document.title.replace(/^\(\d+\) /, "");
       if (!n || !wrap.hidden) {
@@ -2364,7 +2493,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const isEntry = last.kind === "entry";
       icon.textContent = isEntry ? last.side === "long" ? "\u2191" : "\u2193" : "\u2713";
       icon.className = `mt-0.5 grid place-items-center w-8 h-8 rounded-full shrink-0 text-white font-bold ${isEntry ? last.side === "long" ? "bg-up" : "bg-down" : last.pnl >= 0 ? "bg-up" : "bg-down"}`;
-      toast.querySelector("#bt-text").textContent = last.text;
+      toast.querySelector("#bt-text").textContent = `${bots.list().length > 1 ? `${last.botLabel}: ` : ""}${last.text}`;
       toast.querySelector("#bt-more").textContent = `${when(last.time)}${n > 1 ? ` \xB7 ${n - 1} more since you last looked` : ""}`;
       toast.hidden = false;
     }
@@ -2385,11 +2514,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     });
     function open() {
       lastFocus = document.activeElement;
+      const al = bots.alerts();
+      if (al.length) bot = bots.get(al[al.length - 1].botId) || bot;
       wrap.hidden = false;
-      render();
       const n = bot.alerts.length;
+      bots.markAllSeen();
+      render();
       if (n) [...$("#bot-log").children].slice(0, n).forEach((li) => li.classList.add("bg-accent/15", "rounded", "px-1", "-mx-1"));
-      bot.markSeen();
       renderAlerts();
       $("#bot-toggle").focus();
     }
@@ -2409,18 +2540,33 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         close();
       }
     });
-    bot.onChange(() => {
+    const anyOn = () => bots.list().some((b) => b.enabled);
+    $("#bot-remove").addEventListener("click", (e) => {
+      if (e.currentTarget.dataset.armed !== "1") {
+        e.currentTarget.dataset.armed = "1";
+        e.currentTarget.textContent = "Tap again to remove this bot and its trades";
+        return;
+      }
+      e.currentTarget.dataset.armed = "";
+      e.currentTarget.textContent = "Remove this bot";
+      const gone = bot;
+      bot = bots.list()[0];
+      bots.remove(gone.id);
+      render();
+    });
+    bots.onChange(() => {
+      if (!bots.get(bot.id)) bot = bots.list()[0];
       if (!wrap.hidden) render();
       markers();
       renderAlerts();
-      button?.classList.toggle("bot-on", bot.enabled);
+      button?.classList.toggle("bot-on", anyOn());
     });
     view.on("data", markers);
     view.on("bar", () => {
       if (!wrap.hidden) render();
     });
     button?.addEventListener("click", open);
-    button?.classList.toggle("bot-on", bot.enabled);
+    button?.classList.toggle("bot-on", anyOn());
     renderAlerts();
     return { open, close, isOpen: () => !wrap.hidden };
   }
@@ -4083,9 +4229,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     createIndicatorLayer({ view: chartView, store });
     const positionTool = createPositionTool({ view: chartView, store, provider, root: document.getElementById("chart-root") });
     await chartView.ready;
-    const bot = createBot({ provider });
-    const botPanel = createBotPanel({ bot, provider, view: chartView, button: document.getElementById("btn-bot"), statusRoot: document.getElementById("statusbar") });
-    bot.resume();
+    const bots = createBots({ provider });
+    const botPanel = createBotPanel({ bots, provider, view: chartView, button: document.getElementById("btn-bot"), statusRoot: document.getElementById("statusbar") });
+    bots.resume();
     store.subscribe((s, prev) => {
       if (s.demoMode !== prev.demoMode) provider.setIgnoreMarketHours(s.demoMode);
     });
@@ -4117,7 +4263,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       } else if (e.key === "End") chartView.scrollToRealtime();
     });
     document.getElementById("loading").hidden = true;
-    window.meridian = { provider, store, chartView, positionTool, bot };
+    window.meridian = { provider, store, chartView, positionTool, bots };
   }
   main().catch((err) => {
     console.error(err);
