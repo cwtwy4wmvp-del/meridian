@@ -1663,6 +1663,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var fmtUSD = (x, signed = false) => (signed ? x > 0 ? "+" : x < 0 ? "\u2212" : "" : "") + usd.format(Math.abs(x));
 
   // js/bot/strategy.js
+  function tradableBars(bars, sym) {
+    return bars.filter((b) => isMarketOpen(sym.assetClass, b.time));
+  }
   var STRATEGY = { fast: 50, slow: 200, atrLen: 14, atrMult: 2 };
   var DEFAULT_BOT = { symbol: "XAUUSD", tf: "15m", riskPct: 1, startBalance: 1e4 };
   function indicatorsFor(bars) {
@@ -1713,7 +1716,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const a = atr(bars, i, STRATEGY.atrLen);
     if (!(a > 0)) return null;
     const entry = roundTick(fill(sym, b.close, dir), sym);
-    const stop = roundTick(entry - dir * STRATEGY.atrMult * a, sym);
+    const dist = Math.max(STRATEGY.atrMult * a, 10 * (sym.spread || 0));
+    const stop = roundTick(entry - dir * dist, sym);
     if ((entry - stop) * dir <= 0) return null;
     const size = sizePosition(
       { side: dir > 0 ? "long" : "short", entry, stop, target: entry },
@@ -1780,7 +1784,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       maxDrawdownPct: maxDD * 100
     };
   }
-  function backtest(bars, sym, cfg, q2usd) {
+  function backtest(allBars, sym, cfg, q2usd) {
+    const bars = tradableBars(allBars, sym);
     const acct = newAccount(cfg.startBalance);
     const ind = indicatorsFor(bars);
     const equity = [];
@@ -1850,16 +1855,16 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     function processClosed() {
       if (bars.length < 3) return 0;
-      const lastClosed = bars.length - 2;
-      let start2 = bars.findIndex((b) => b.time > (state.lastTime ?? Infinity));
+      const s = sym(), q = q2usd();
+      const tb = tradableBars(bars.slice(0, -1), s);
+      let start2 = tb.findIndex((b) => b.time > (state.lastTime ?? Infinity));
       if (start2 < 0) return 0;
       start2 = Math.max(1, start2);
-      const ind = indicatorsFor(bars);
-      const s = sym(), q = q2usd();
+      const ind = indicatorsFor(tb);
       let n = 0;
-      for (let i = start2; i <= lastClosed; i++) {
-        for (const ev of stepBar(state.acct, s, bars, i, ind, state.cfg, q)) note(describe(ev), bars[i].time);
-        state.lastTime = bars[i].time;
+      for (let i = start2; i < tb.length; i++) {
+        for (const ev of stepBar(state.acct, s, tb, i, ind, state.cfg, q)) note(describe(ev), tb[i].time);
+        state.lastTime = tb[i].time;
         n++;
       }
       return n;
@@ -1872,7 +1877,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         if (bars.length > 6e3) bars.splice(0, bars.length - 5e3);
         processClosed();
       } else return;
-      if (state.acct.position && checkStop(state.acct, sym(), bar, q2usd())) {
+      if (state.acct.position && isMarketOpen(sym().assetClass, bar.time) && checkStop(state.acct, sym(), bar, q2usd())) {
         const t = state.acct.trades[state.acct.trades.length - 1];
         note(describe({ type: "stop", trade: t }), bar.time);
       }
@@ -1898,7 +1903,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         return;
       }
       if (state.lastTime == null) {
-        state.lastTime = bars.length >= 2 ? bars[bars.length - 2].time : null;
+        const tb = tradableBars(bars.slice(0, -1), sym());
+        state.lastTime = tb.length ? tb[tb.length - 1].time : bars.length >= 2 ? bars[bars.length - 2].time : null;
         note("Bot started");
       } else {
         const n = processClosed();
