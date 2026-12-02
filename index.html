@@ -1916,6 +1916,35 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     if (!acct.position && openPosition(acct, sym, sig, bars, i, cfg, q2usd)) events.push({ type: "entry", position: { ...acct.position } });
     return events;
   }
+  function explainWaiting(bars, sym, cfg, position, tfSec) {
+    const n = bars.length;
+    if (n < STRATEGY.slow + 2) return `Needs ${STRATEGY.slow} candles of history before it can trade.`;
+    const strategy = cfg.strategy || "cross";
+    const ind = indicatorsFor(bars, strategy, tfSec);
+    const i = n - 1, b = bars[i];
+    const px = (v) => v.toFixed(sym.decimals);
+    if (position) {
+      const dir = position.dir > 0 ? "long" : "short";
+      return `In a ${dir} trade: it closes at the stop${position.target != null ? " or the target" : ""}${strategy === "pullback" ? ", or if the 4H trend turns" : " or on the opposite signal"}.`;
+    }
+    if (strategy === "cross") {
+      const up2 = ind.fast[i] > ind.slow[i];
+      return `EMA 50 (${px(ind.fast[i])}) is ${up2 ? "above" : "below"} the SMA 200 (${px(ind.slow[i])}). Next trade: a ${up2 ? "SELL when the EMA 50 crosses below" : "BUY when the EMA 50 crosses above"} the SMA 200.`;
+    }
+    if (strategy === "price200") {
+      const side = ind.side[i];
+      return side ? `Price is ${side > 0 ? "above" : "below"} the EMA 200 (${px(ind.line[i])}). Next trade: a ${side > 0 ? "SELL when it closes clearly below" : "BUY when it closes clearly above"} it.` : `Price is right at the EMA 200 (${px(ind.line[i])}): waiting for a clear close above or below.`;
+    }
+    const bias = ind.bias[i];
+    if (!bias) return "4H trend is mixed (EMA 50 and EMA 200 disagree with the price), so it sits out: no buys or sells until the 4H trend is clear.";
+    const up = bias > 0;
+    const trend = `4H trend is ${up ? "UP, so it only buys" : "DOWN, so it only sells"}.`;
+    const aboveBoth = b.close > ind.fast[i] && b.close > ind.slow[i];
+    const belowBoth = b.close < ind.fast[i] && b.close < ind.slow[i];
+    if (up && !aboveBoth) return `${trend} Waiting for price to be back above both EMAs on this timeframe (EMA 50 ${px(ind.fast[i])}, EMA 200 ${px(ind.slow[i])}).`;
+    if (!up && !belowBoth) return `${trend} Price is above the EMAs on this timeframe; waiting for it to drop back below both (EMA 50 ${px(ind.fast[i])}, EMA 200 ${px(ind.slow[i])}).`;
+    return `${trend} Price is ${up ? "above" : "below"} both EMAs; waiting for a ${up ? "dip to" : "bounce up to"} the EMA 50 (${px(ind.fast[i])}) and a ${up ? "green" : "red"} rejection candle.`;
+  }
   function stats(trades, startBalance) {
     const wins = trades.filter((t) => t.pnl > 0), losses = trades.filter((t) => t.pnl <= 0);
     const grossWin = wins.reduce((s, t) => s + t.pnl, 0), grossLoss = -losses.reduce((s, t) => s + t.pnl, 0);
@@ -2138,6 +2167,20 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       get position() {
         return state.acct.position ? { ...state.acct.position } : null;
       },
+      /** Time of the last closed candle the bot has checked (UNIX s), or null. */
+      get lastChecked() {
+        return state.lastTime ?? null;
+      },
+      /** Plain-English: what the strategy is waiting for right now (null if not running / no data). */
+      waiting() {
+        if (!state.enabled || bars.length < 3) return null;
+        try {
+          const tb = tradableBars(bars.slice(0, -1), sym());
+          return explainWaiting(tb, sym(), state.cfg, state.acct.position, provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec);
+        } catch {
+          return null;
+        }
+      },
       get bars() {
         return bars;
       },
@@ -2341,6 +2384,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           <button id="bot-toggle" class="h-11 px-5 rounded-md font-semibold text-white"></button>
         </div>
         <p id="bot-err" class="mt-2 text-[13px] text-down" hidden></p>
+        <div id="bot-wait" class="mt-3 p-3 rounded-lg bg-ink-900 border border-ink-700 text-[13px] leading-relaxed" hidden>
+          <p class="text-dim text-[12px]">What it's waiting for</p>
+          <p id="bot-wait-text" class="text-fg mt-0.5"></p>
+          <p id="bot-wait-time" class="text-dim text-[12px] mt-1"></p>
+        </div>
         <p class="mt-3 text-[13px] text-mute leading-relaxed">
           <span class="text-fg">Strategy:</span> <span id="bot-strat-text"></span>
           <span id="bot-strat-stop">Stop at ${STRATEGY.atrMult}\xD7 ATR(${STRATEGY.atrLen}).</span> Each trade risks a fixed % of the balance. Trades only on closed bars and pays a typical spread.
@@ -2411,9 +2459,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         const dot = b.status === "error" ? "bg-down" : b.enabled ? "bg-up" : "bg-dim";
         const pos = b.position ? ` \xB7 ${b.position.dir > 0 ? "long" : "short"}` : "";
         const n = b.alerts.length;
-        return `<button data-bot="${esc(b.id)}" class="relative flex items-center gap-2 h-10 px-3 rounded-lg border whitespace-nowrap text-[13px] ${on ? "border-accent bg-accent/15 text-fg" : "border-ink-600 text-mute hover:text-fg"}" aria-pressed="${on}">
+        return `<button data-bot="${esc(b.id)}" class="relative shrink-0 flex items-center gap-2 h-10 px-3 rounded-lg border whitespace-nowrap text-[13px] ${on ? "border-accent bg-accent/15 text-fg" : "border-ink-600 text-mute hover:text-fg"}" aria-pressed="${on}">
         <span class="w-2 h-2 rounded-full ${dot}"></span>${esc(b.label)}${esc(pos)}${n ? ' <span class="text-down font-bold">\u2022</span>' : ""}</button>`;
-      }).join("") + (bots.canAdd() ? `<button id="bot-add" class="flex items-center h-10 px-3 rounded-lg border border-dashed border-ink-600 text-mute hover:text-fg whitespace-nowrap text-[13px]">+ Add bot</button>` : "");
+      }).join("") + (bots.canAdd() ? `<button id="bot-add" class="shrink-0 flex items-center h-10 px-3 rounded-lg border border-dashed border-ink-600 text-mute hover:text-fg whitespace-nowrap text-[13px]">+ Add bot</button>` : "");
       tabs.querySelectorAll("[data-bot]").forEach((el) => el.addEventListener("click", () => {
         bot = bots.get(el.dataset.bot) || bot;
         resetArmed = false;
@@ -2439,6 +2487,15 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const dot = $("#bot-dot");
       const statusText = bot.status === "error" ? "Couldn\u2019t start" : bot.status === "starting" ? "Starting\u2026" : running ? `Running on ${sym.display} \xB7 ${provider.listTimeframes().find((t) => t.id === cfg.tf)?.label}` : "Stopped";
       $("#bot-status").textContent = statusText;
+      const wait = running ? bot.waiting() : null;
+      $("#bot-wait").hidden = !wait;
+      if (wait) {
+        $("#bot-wait-text").textContent = wait;
+        const tfLabel = provider.listTimeframes().find((t) => t.id === cfg.tf)?.label ?? cfg.tf;
+        const lc = bot.lastChecked;
+        const open2 = provider.isMarketOpen(cfg.symbol);
+        $("#bot-wait-time").textContent = (lc ? `Last ${tfLabel} candle checked: the one that opened ${when(lc)}. ` : "") + (open2 ? `It checks again when the next ${tfLabel} candle closes.` : "The market is closed, so nothing will happen until it reopens.");
+      }
       dot.className = `w-2.5 h-2.5 rounded-full shrink-0 ${bot.status === "error" ? "bg-down" : running ? "bg-up animate-pulse" : "bg-dim"}`;
       const tg = $("#bot-toggle");
       tg.textContent = running ? "Stop bot" : "Start bot";
@@ -2466,7 +2523,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       op.textContent = bot.position ? money(a.openPnl, true) : "\u2014";
       op.className = `num text-[16px] font-semibold ${tone(bot.position ? a.openPnl : 0)}`;
       $("#bot-eq").textContent = money(a.equity);
-      $("#bot-stats").textContent = st.count ? `${st.count} closed trade${st.count === 1 ? "" : "s"} \xB7 ${(st.winRate * 100).toFixed(0)}% won \xB7 profit factor ${Number.isFinite(st.profitFactor) ? st.profitFactor.toFixed(2) : "\u221E"} \xB7 worst drop ${st.maxDrawdownPct.toFixed(1)}%` : `No closed trades yet. Crossovers are rare: on ${provider.listTimeframes().find((t) => t.id === cfg.tf)?.label ?? cfg.tf} the first trade can take ${cfg.tf === "4h" ? "days or weeks" : cfg.tf === "1h" ? "a day or more" : "hours or days"}.`;
+      $("#bot-stats").textContent = st.count ? `${st.count} closed trade${st.count === 1 ? "" : "s"} \xB7 ${(st.winRate * 100).toFixed(0)}% won \xB7 profit factor ${Number.isFinite(st.profitFactor) ? st.profitFactor.toFixed(2) : "\u221E"} \xB7 worst drop ${st.maxDrawdownPct.toFixed(1)}%` : `No closed trades yet. Good setups are rare: on ${provider.listTimeframes().find((t) => t.id === cfg.tf)?.label ?? cfg.tf} the first trade can take ${cfg.tf === "4h" ? "days or weeks" : cfg.tf === "1h" ? "a day or more" : "hours or days"}.`;
       const p = bot.position;
       $("#bot-pos").innerHTML = p ? `
       <div class="p-3 rounded-lg border ${p.dir > 0 ? "border-up/50 bg-up/10" : "border-down/50 bg-down/10"}">
