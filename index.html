@@ -1693,6 +1693,17 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   };
   var H4 = 14400;
   var DAY = 86400;
+  var TREND_TF = { "4h": { sec: 14400, label: "4H" }, "1h": { sec: 3600, label: "1H" }, off: { sec: 0, label: "chart" } };
+  var trendLabel = (trendTf) => (TREND_TF[trendTf] || TREND_TF["4h"]).label;
+  var SKIP_TEXT = {
+    data: "not enough overnight candles to measure the Asian range",
+    tiny: "the Asian range was too tiny",
+    exhausted: "the Asian range was already stretched",
+    dead: "the market was too quiet",
+    trend: "the trend was mixed",
+    adx: "the trend was too weak (ADX 20 or below)",
+    against: "price broke out against the trend"
+  };
   function rsi(closes, n = 14) {
     const out = new Array(closes.length).fill(null);
     if (closes.length <= n) return out;
@@ -1746,7 +1757,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     return out;
   }
-  function htfContext(htf) {
+  function htfContext(htf, step = H4) {
     const closes = htf.map((b) => b.close);
     const e50 = ema(closes, 50), e200 = ema(closes, 200), ax = adx(htf, SESSION.adxLen);
     const trend = htf.map((b, k) => {
@@ -1760,7 +1771,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       let lo = 0, hi = htf.length - 1, ans = -1;
       while (lo <= hi) {
         const m = lo + hi >> 1;
-        if (htf[m].time + H4 <= t) {
+        if (htf[m].time + step <= t) {
           ans = m;
           lo = m + 1;
         } else hi = m - 1;
@@ -1787,22 +1798,41 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     for (let j = i - L + 1; j <= i; j++) s += atrs[j];
     return atrs[i] < SESSION.deadAtr * (s / L);
   }
+  function trendSource(bars, tfSec, htf, trendTf, atrs) {
+    const tt = TREND_TF[trendTf] ? trendTf : "4h";
+    if (tt === "off") {
+      const closes = bars.map((b) => b.close);
+      const e50 = ema(closes, 50), e200 = ema(closes, 200);
+      const scale2 = Math.sqrt(H4 / tfSec);
+      return { mode: "off", ready: true, at: (i) => {
+        const c = closes[i];
+        const dir = e50[i] == null || e200[i] == null ? 0 : c > e200[i] && e50[i] > e200[i] ? 1 : c < e200[i] && e50[i] < e200[i] ? -1 : 0;
+        return { dir, adx: null, atr4h: atrs[i] * scale2 };
+      } };
+    }
+    const step = TREND_TF[tt].sec;
+    const ctx = htf?.length ? htfContext(htf, step) : null;
+    const scale = Math.sqrt(H4 / step);
+    return { mode: tt, ready: !!ctx, ctx, at: (i, closeT) => {
+      const k = ctx ? ctx.finishedBy(closeT) : -1;
+      return k >= 0 ? { dir: ctx.trend[k], adx: ctx.adx[k], atr4h: ctx.atr[k] * scale } : { dir: 0, adx: null, atr4h: null };
+    } };
+  }
   var rulesFor = (kind) => ({
     killPct: SESSION.killPct,
     fridayCut: SESSION.fridayCut,
     dailyCut: kind === "asianBreakout" ? SESSION.breakoutDailyCut : null,
     onePerDay: kind === "asianBreakout"
   });
-  function sessionPullbackIndicators(bars, tfSec, htf, sym) {
+  function sessionPullbackIndicators(bars, tfSec, htf, sym, opts = {}) {
     const S = SESSION, n = bars.length;
     const closes = bars.map((b) => b.close);
     const e20 = ema(closes, S.emaPullback), r = rsi(closes, S.rsiLen), atrs = atrSeries(bars);
-    const ctx = htf?.length ? htfContext(htf) : null;
+    const src = trendSource(bars, tfSec, htf, opts.trendTf, atrs);
     const signal = new Array(n).fill(0), plan = new Array(n).fill(null), bias = new Array(n).fill(0);
     for (let i = Math.max(S.swing, S.rsiLookback); i < n; i++) {
       const b = bars[i], closeT = b.time + tfSec, a = atrs[i];
-      const k = ctx ? ctx.finishedBy(closeT) : -1;
-      const dir = k >= 0 ? ctx.trend[k] : 0;
+      const dir = src.at(i, closeT).dir;
       bias[i] = dir;
       if (!dir || e20[i] == null || r[i] == null || !(a > 0)) continue;
       if (!inWindow(closeT, S.pullbackWindow) || deadAt(atrs, i)) continue;
@@ -1821,12 +1851,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       signal[i] = dir;
       plan[i] = { stop, split: true };
     }
-    return { signal, plan, bias, fast: e20, slow: null, rsi: r, noReverse: true, noTrendExit: true, rules: rulesFor("sessionPullback"), ctx };
+    return { signal, plan, bias, fast: e20, slow: null, rsi: r, noReverse: true, noTrendExit: true, rules: rulesFor("sessionPullback"), ctx: src.ctx, trend: src };
   }
-  function asianBreakoutIndicators(bars, tfSec, htf, sym) {
+  function asianBreakoutIndicators(bars, tfSec, htf, sym, opts = {}) {
     const S = SESSION, n = bars.length;
     const atrs = atrSeries(bars);
-    const ctx = htf?.length ? htfContext(htf) : null;
+    const src = trendSource(bars, tfSec, htf, opts.trendTf, atrs);
+    const skips = /* @__PURE__ */ new Map();
     const signal = new Array(n).fill(0), plan = new Array(n).fill(null), bias = new Array(n).fill(0);
     const ranges = /* @__PURE__ */ new Map();
     const buffer = 2 * (sym.spread || 0);
@@ -1842,26 +1873,47 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         ranges.set(d, r2);
         continue;
       }
-      const k = ctx ? ctx.finishedBy(closeT) : -1;
-      const dir = k >= 0 ? ctx.trend[k] : 0;
+      const t = src.at(i, closeT), dir = t.dir;
       bias[i] = dir;
       if (!inWindow(closeT, S.breakoutWindow)) continue;
       const r = ranges.get(d);
-      if (!r || r.count < expected * 0.6) continue;
+      const skip = (why) => {
+        skips.set(d, why);
+      };
+      if (!r || r.count < expected * 0.6) {
+        skip("data");
+        continue;
+      }
       const size = r.hi - r.lo;
-      if (size < S.tinyRangeAtr * r.atrAtEnd) continue;
-      if (k >= 0 && size > S.exhaustedHtfAtr * ctx.atr[k]) continue;
-      if (deadAt(atrs, i) || !dir || !(ctx.adx[k] > S.adxMin)) continue;
+      if (size < S.tinyRangeAtr * r.atrAtEnd) {
+        skip("tiny");
+        continue;
+      }
+      if (t.atr4h != null && size > S.exhaustedHtfAtr * t.atr4h) {
+        skip("exhausted");
+        continue;
+      }
+      if (deadAt(atrs, i)) {
+        skip("dead");
+        continue;
+      }
+      if (!dir) {
+        skip("trend");
+        continue;
+      }
+      if (src.mode !== "off" && !(t.adx > S.adxMin)) {
+        skip("adx");
+        continue;
+      }
       if (dir > 0 && b.close >= r.hi + buffer) {
         signal[i] = 1;
         plan[i] = { stop: r.lo, split: true };
-      }
-      if (dir < 0 && b.close <= r.lo - buffer) {
+      } else if (dir < 0 && b.close <= r.lo - buffer) {
         signal[i] = -1;
         plan[i] = { stop: r.hi, split: true };
-      }
+      } else if (dir > 0 && b.close <= r.lo - buffer || dir < 0 && b.close >= r.hi + buffer) skip("against");
     }
-    return { signal, plan, bias, ranges, noReverse: true, noTrendExit: true, rules: rulesFor("asianBreakout"), ctx };
+    return { signal, plan, bias, ranges, skips, noReverse: true, noTrendExit: true, rules: rulesFor("asianBreakout"), ctx: src.ctx, trend: src };
   }
   var timeExitDue = (rules, barTime, tfSec) => {
     if (!rules) return false;
@@ -1933,10 +1985,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     return out;
   }
-  var DEFAULT_BOT = { symbol: "XAUUSD", tf: "15m", riskPct: 1, startBalance: 1e4, strategy: "cross" };
-  function indicatorsFor(bars, strategy = "cross", tfSec = null, htf = null, sym = null) {
-    if (strategy === "sessionPullback") return sessionPullbackIndicators(bars, tfSec || barSeconds(bars), htf, sym || {});
-    if (strategy === "asianBreakout") return asianBreakoutIndicators(bars, tfSec || barSeconds(bars), htf, sym || {});
+  var DEFAULT_BOT = { symbol: "XAUUSD", tf: "15m", riskPct: 1, startBalance: 1e4, strategy: "cross", trendTf: "4h" };
+  var htfFor = (cfg) => STRATEGIES[cfg.strategy]?.needsHtf && (cfg.trendTf || "4h") !== "off" ? cfg.trendTf || "4h" : null;
+  function indicatorsFor(bars, strategy = "cross", tfSec = null, htf = null, sym = null, opts = {}) {
+    if (strategy === "sessionPullback") return sessionPullbackIndicators(bars, tfSec || barSeconds(bars), htf, sym || {}, opts);
+    if (strategy === "asianBreakout") return asianBreakoutIndicators(bars, tfSec || barSeconds(bars), htf, sym || {}, opts);
     const closes = bars.map((b) => b.close);
     if (strategy === "price200") {
       const line = ema(closes, STRATEGY.slow);
@@ -2250,36 +2303,40 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     return `${trend} Price is ${up ? "above" : "below"} both EMAs; waiting for a ${up ? "dip to" : "bounce up to"} the EMA 50 (${px(ind.fast[i])}) and a ${up ? "green" : "red"} rejection candle.`;
   }
   function explainSession(bars, sym, cfg, tfSec, htf, acct, strategy, px) {
-    if (!htf?.length) return "Loading the 4H history it needs for the trend\u2026";
+    const tt = cfg.trendTf || "4h", T = tt === "off" ? "Chart" : trendLabel(tt);
+    if (tt !== "off" && !htf?.length) return `Loading the ${T} history it needs for the trend\u2026`;
     if (acct?.killed && acct.day === utcDay2(bars[bars.length - 1]?.time ?? 0)) return "Daily loss limit reached: no more trades until tomorrow (UTC).";
-    const ind = indicatorsFor(bars, strategy, tfSec, htf, sym);
+    const ind = indicatorsFor(bars, strategy, tfSec, htf, sym, { trendTf: tt });
     const i = bars.length - 1, b = bars[i];
     if (!b) return "Waiting for candles\u2026";
     const closeT = b.time + tfSec;
-    const k = ind.ctx.finishedBy(closeT);
-    const trend = k >= 0 ? ind.ctx.trend[k] : 0;
-    const tText = trend > 0 ? "4H trend is UP, so it only buys." : trend < 0 ? "4H trend is DOWN, so it only sells." : "4H trend is mixed, so it sits out until it is clear.";
+    const t = ind.trend.at(i, closeT), trend = t.dir;
+    const tText = trend > 0 ? `${T} trend is UP, so it only buys.` : trend < 0 ? `${T} trend is DOWN, so it only sells.` : `${T} trend is mixed, so it sits out until it is clear.`;
     const m = Math.floor((closeT % 86400 + 86400) % 86400 / 60);
     const hhmm = (x) => `${String(Math.floor(x / 60)).padStart(2, "0")}:${String(x % 60).padStart(2, "0")}`;
     if (strategy === "sessionPullback") {
       const [a2, z2] = SESSION.pullbackWindow;
       const when2 = m < a2 || m > z2 ? ` Outside trading hours: it only trades ${hhmm(a2)}\u2013${hhmm(z2)} UTC.` : "";
       if (!trend) return tText + when2;
-      return `${tText}${when2} Waiting for a dip to the EMA 20 (${px(ind.fast[i])}) with RSI ${trend > 0 ? "below 45" : "above 55"} (now ${ind.rsi[i]?.toFixed(0)}), then a ${trend > 0 ? "green" : "red"} candle closing back ${trend > 0 ? "above" : "below"} it.`;
+      return `${tText}${when2} Waiting for a ${trend > 0 ? "dip down" : "bounce up"} to the EMA 20 (${px(ind.fast[i])}) with RSI ${trend > 0 ? "below 45" : "above 55"} (now ${ind.rsi[i]?.toFixed(0)}), then a ${trend > 0 ? "green" : "red"} candle closing back ${trend > 0 ? "above" : "below"} it.`;
     }
     const [a, z] = SESSION.breakoutWindow;
     const day = utcDay2(b.time);
     const r = ind.ranges.get(day);
+    const skipped = ind.skips.get(day);
     if (acct?.lastEntryDay === day) return "Already took today's breakout trade: one a day. Next chance tomorrow from 07:00 UTC.";
     if (m < a) return r ? `Recording the Asian range: high ${px(r.hi)}, low ${px(r.lo)} so far. Trading starts at 07:00 UTC. ${tText}` : `Waiting for the Asian session (00:00\u201306:45 UTC) to record today's range. ${tText}`;
-    if (m > z) return `Today's breakout window (07:00\u201315:00 UTC) has closed. Next chance tomorrow. ${tText}`;
+    const rangeText = r ? ` (Asian range ${px(r.lo)}\u2013${px(r.hi)})` : "";
+    if (m > z) {
+      const why = skipped ? `Skipped today: ${SKIP_TEXT[skipped]}${rangeText}.` : `No breakout today${rangeText}: price never closed far enough past the range.`;
+      return `${why} The window (07:00\u201315:00 UTC) has closed; next chance tomorrow. ${tText}`;
+    }
     if (!r) return "No Asian range recorded for today.";
     const size = r.hi - r.lo;
-    if (size < SESSION.tinyRangeAtr * r.atrAtEnd) return `Today's Asian range (${px(r.lo)}\u2013${px(r.hi)}) is too tiny to trade. ${tText}`;
-    if (k >= 0 && size > SESSION.exhaustedHtfAtr * ind.ctx.atr[k]) return `Today's Asian range (${px(r.lo)}\u2013${px(r.hi)}) is already stretched, so it skips today.`;
-    const adxNow = k >= 0 ? ind.ctx.adx[k] : null;
-    if (!trend) return `${tText} Asian range ${px(r.lo)}\u2013${px(r.hi)}.`;
-    if (!(adxNow > SESSION.adxMin)) return `${tText} But 4H ADX is ${adxNow?.toFixed(0) ?? "\u2014"} (needs above ${SESSION.adxMin}), so no breakout trades right now. Asian range ${px(r.lo)}\u2013${px(r.hi)}.`;
+    if (size < SESSION.tinyRangeAtr * r.atrAtEnd) return `Skipped today: ${SKIP_TEXT.tiny}${rangeText}. ${tText}`;
+    if (t.atr4h != null && size > SESSION.exhaustedHtfAtr * t.atr4h) return `Skipped today: ${SKIP_TEXT.exhausted}${rangeText}, bigger than 1.5\xD7 a typical 4H candle. ${tText}`;
+    if (!trend) return `${tText}${rangeText}`;
+    if (tt !== "off" && !(t.adx > SESSION.adxMin)) return `${tText} But ${T} ADX is ${t.adx?.toFixed(0) ?? "\u2014"} (needs above ${SESSION.adxMin}), so no breakout trades right now${rangeText}.`;
     const buf = 2 * (sym.spread || 0);
     return trend > 0 ? `${tText} Buys if a 15m candle closes above ${px(r.hi + buf)} (Asian high ${px(r.hi)} + ${px(buf)}). Stop would be the Asian low ${px(r.lo)}.` : `${tText} Sells if a 15m candle closes below ${px(r.lo - buf)} (Asian low ${px(r.lo)} \u2212 ${px(buf)}). Stop would be the Asian high ${px(r.hi)}.`;
   }
@@ -2309,7 +2366,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   function backtest(allBars, sym, cfg, q2usd, htfBars = null) {
     const bars = tradableBars(allBars, sym);
     const acct = newAccount(cfg.startBalance);
-    const ind = indicatorsFor(bars, cfg.strategy, TF_SEC[cfg.tf], htfBars ? tradableBars(htfBars, sym) : null, sym);
+    const ind = indicatorsFor(bars, cfg.strategy, TF_SEC[cfg.tf], htfBars ? tradableBars(htfBars, sym) : null, sym, { trendTf: cfg.trendTf });
     ind.tfSec = TF_SEC[cfg.tf];
     const equity = [];
     for (let i = 1; i < bars.length; i++) {
@@ -2349,10 +2406,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     let bars = [];
     let unsub = null, status = "stopped", error = null;
     let htf = null, htfBucket = 0;
-    const needsHtf = () => !!STRATEGIES[state.cfg.strategy]?.needsHtf;
+    const needsHtf = () => !!htfFor(state.cfg);
+    const htfSec = () => TREND_TF[htfFor(state.cfg)]?.sec || 14400;
     async function loadHtf() {
-      htf = await provider.getHistory(state.cfg.symbol, "4h");
-      htfBucket = Math.floor(provider.now() / 14400);
+      htf = await provider.getHistory(state.cfg.symbol, htfFor(state.cfg));
+      htfBucket = Math.floor(provider.now() / htfSec());
     }
     const listeners = /* @__PURE__ */ new Set();
     const save = () => {
@@ -2416,7 +2474,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       if (start2 < 0) return 0;
       start2 = Math.max(1, start2);
       const tfSec = provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec;
-      const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, htf ? tradableBars(htf, s) : null, s);
+      const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, needsHtf() && htf ? tradableBars(htf, s) : null, s, { trendTf: state.cfg.trendTf });
       ind.tfSec = tfSec;
       let n = 0;
       for (let i = start2; i < tb.length; i++) {
@@ -2430,7 +2488,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const last = bars[bars.length - 1];
       if (last && bar.time === last.time) bars[bars.length - 1] = bar;
       else if (!last || bar.time > last.time) {
-        if (needsHtf() && Math.floor(bar.time / 14400) > htfBucket) loadHtf().then(() => {
+        if (needsHtf() && Math.floor(bar.time / htfSec()) > htfBucket) loadHtf().then(() => {
           processClosed();
           save();
           emit();
@@ -2496,7 +2554,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       get label() {
         const tf = provider.listTimeframes().find((t) => t.id === state.cfg.tf)?.label ?? state.cfg.tf;
         const st = state.cfg.strategy && state.cfg.strategy !== "cross" ? ` \xB7 ${STRATEGIES[state.cfg.strategy]?.short}` : "";
-        return `${sym().display} \xB7 ${tf}${st}`;
+        const tt = STRATEGIES[state.cfg.strategy]?.needsHtf ? ` \xB7 ${(state.cfg.trendTf || "4h") === "off" ? "no HTF" : `${trendLabel(state.cfg.trendTf)} trend`}` : "";
+        return `${sym().display} \xB7 ${tf}${st}${tt}`;
       },
       get enabled() {
         return state.enabled;
@@ -2542,7 +2601,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
             state.cfg,
             state.acct.position,
             provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec,
-            htf ? tradableBars(htf, sym()) : null,
+            needsHtf() && htf ? tradableBars(htf, sym()) : null,
             state.acct
           );
         } catch {
@@ -2588,6 +2647,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         if (state.enabled || state.acct.position) return false;
         state.cfg = { ...state.cfg, ...patch };
         bars = [];
+        htf = null;
+        htfBucket = 0;
         save();
         emit();
         return true;
@@ -2776,6 +2837,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
             <select id="bot-risk" class="w-full h-11 px-2 rounded-md bg-ink-900 border border-ink-600 text-fg text-[16px]">
               <option value="0.5">0.5%</option><option value="1">1%</option><option value="2">2%</option></select></label>
         </div>
+        <label id="bot-trend-wrap" class="block mt-2"><span class="block text-[12px] text-dim mb-1">Trend filter (which candles decide buy-only or sell-only)</span>
+          <select id="bot-trend" class="w-full h-11 px-2 rounded-md bg-ink-900 border border-ink-600 text-fg text-[16px]">
+            <option value="4h">4H trend (slower, fewer trades)</option>
+            <option value="1h">1H trend (reacts faster, more trades)</option>
+            <option value="off">Off: use this chart's EMA 50 / 200 (no ADX check)</option></select></label>
         <p id="bot-cfg-note" class="mt-1.5 text-[12px] text-dim"></p>
       </section>
 
@@ -2816,7 +2882,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     </div>`;
     document.body.appendChild(wrap);
     const $ = (id) => wrap.querySelector(id);
-    const selSym = $("#bot-sym"), selTf = $("#bot-tf"), selRisk = $("#bot-risk"), selStrat = $("#bot-strat");
+    const selSym = $("#bot-sym"), selTf = $("#bot-tf"), selRisk = $("#bot-risk"), selStrat = $("#bot-strat"), selTrend = $("#bot-trend");
     selSym.innerHTML = provider.listSymbols().map((s) => `<option value="${esc(s.id)}">${esc(s.display)}</option>`).join("");
     selTf.innerHTML = provider.listTimeframes().map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("");
     let lastFocus = null, resetArmed = false;
@@ -2876,11 +2942,18 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       selTf.value = cfg.tf;
       selRisk.value = String(cfg.riskPct);
       selStrat.value = cfg.strategy || "cross";
+      selTrend.value = cfg.trendTf || "4h";
       const strat = STRATEGIES[selStrat.value];
-      $("#bot-strat-text").textContent = (selStrat.value === "asianBreakout" ? strat.text : strat.text.replace("gold", sym.display)) + (strat.split ? ` ${SESSION_TEXT}` : "");
+      let stratText = selStrat.value === "asianBreakout" ? strat.text : strat.text.replace("gold", sym.display);
+      if (strat.needsHtf) {
+        const tt = cfg.trendTf || "4h";
+        stratText = tt === "off" ? stratText.replace(/the 4H trend/g, "the trend on this chart (EMA 50 / 200)").replace(/ and 4H ADX is above 20/, "").replace("4H trend", "trend") : stratText.replace(/4H/g, trendLabel(tt));
+      }
+      $("#bot-strat-text").textContent = stratText + (strat.split ? ` ${SESSION_TEXT}` : "");
       $("#bot-strat-stop").hidden = !!strat.target;
+      $("#bot-trend-wrap").hidden = !strat.needsHtf;
       const locked = running || !!bot.position;
-      for (const s of [selSym, selTf, selRisk, selStrat]) s.disabled = locked;
+      for (const s of [selSym, selTf, selRisk, selStrat, selTrend]) s.disabled = locked;
       const extra = !provider.isSimulated && cfg.symbol !== view.symbol?.id;
       $("#bot-cfg-note").textContent = locked ? "Stop the bot to change these. Stopping closes any open trade." : extra ? "Tip: with live prices, a bot market different from your chart uses ~1 extra credit a minute." : "";
       $("#bot-bal").textContent = money(a.balance);
@@ -2905,7 +2978,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       </div>` : "";
       $("#bot-closenow")?.addEventListener("click", () => bot.closeNow());
       const log = bot.log.slice(-8).reverse();
-      $("#bot-log").innerHTML = log.length ? log.map((l) => `<li class="flex gap-2"><span class="text-dim whitespace-nowrap num">${esc(when(l.time))}</span><span class="text-mute">${esc(l.text)}</span></li>`).join("") : '<li class="text-dim">Nothing yet. Tap Start bot.</li>';
+      $("#bot-log").innerHTML = log.length ? log.map((l) => `<li class="flex gap-2"><span class="text-dim whitespace-nowrap num shrink-0">${esc(when(l.time))}</span><span class="text-mute">${esc(l.text)}</span></li>`).join("") : '<li class="text-dim">Nothing yet. Tap Start bot.</li>';
       const trades = bot.trades.slice(-20).reverse();
       $("#bot-trades").innerHTML = trades.length ? tradeTable(trades, sym) : '<p class="text-[13px] text-dim">None yet.</p>';
     }
@@ -2920,14 +2993,15 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     async function runBacktest() {
       const out = $("#bot-bt-out"), btn = $("#bot-bt");
-      const cfg = { ...bot.cfg, symbol: selSym.value, tf: selTf.value, riskPct: +selRisk.value, strategy: selStrat.value, startBalance: 1e4 };
+      const cfg = { ...bot.cfg, symbol: selSym.value, tf: selTf.value, riskPct: +selRisk.value, strategy: selStrat.value, trendTf: selTrend.value, startBalance: 1e4 };
       const sym = provider.getSymbol(cfg.symbol);
       btn.disabled = true;
       btn.textContent = "Testing\u2026";
       out.innerHTML = "";
       try {
         const bars = await provider.getHistory(cfg.symbol, cfg.tf);
-        const htfBars = STRATEGIES[cfg.strategy]?.needsHtf ? await provider.getHistory(cfg.symbol, "4h") : null;
+        const htfTf = htfFor(cfg);
+        const htfBars = htfTf ? await provider.getHistory(cfg.symbol, htfTf) : null;
         const conv = sym.quote === "USD" ? 1 : sym.base === "USD" ? 1 / bars[bars.length - 1].close : 1;
         const r = backtest(bars, sym, cfg, conv, htfBars);
         out.innerHTML = btResult(r, sym, cfg);
@@ -2945,7 +3019,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const tf = provider.listTimeframes().find((t) => t.id === cfg.tf)?.label;
       const cell = (label, val, cls = "text-fg") => `<div class="p-2.5 rounded-lg bg-ink-900"><p class="text-[12px] text-dim">${label}</p><p class="num font-semibold ${cls}">${val}</p></div>`;
       return `
-      <p class="text-[13px] text-mute">${esc(STRATEGIES[cfg.strategy || "cross"].name)} \xB7 ${esc(sym.display)} \xB7 ${esc(tf)} \xB7 ${esc(yday(r.from))} \u2013 ${esc(yday(r.to))} \xB7 ${cfg.riskPct}% risk \xB7 ${provider.isSimulated ? "simulated prices" : "real prices"}</p>
+      <p class="text-[13px] text-mute">${esc(STRATEGIES[cfg.strategy || "cross"].name)} \xB7 ${esc(sym.display)} \xB7 ${esc(tf)}${STRATEGIES[cfg.strategy]?.needsHtf ? ` \xB7 ${(cfg.trendTf || "4h") === "off" ? "trend filter off" : `${trendLabel(cfg.trendTf)} trend`}` : ""} \xB7 ${esc(yday(r.from))} \u2013 ${esc(yday(r.to))} \xB7 ${cfg.riskPct}% risk \xB7 ${provider.isSimulated ? "simulated prices" : "real prices"}</p>
       <div class="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-2">
         ${cell("$10,000 became", money(end), tone(end - cfg.startBalance))}
         ${cell("Return", `${end >= cfg.startBalance ? "+" : "\u2212"}${Math.abs((end - cfg.startBalance) / cfg.startBalance * 100).toFixed(2)}%`, tone(end - cfg.startBalance))}
@@ -3128,6 +3202,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     selSym.addEventListener("change", () => bot.configure({ symbol: selSym.value }));
     selTf.addEventListener("change", () => bot.configure({ tf: selTf.value }));
     selRisk.addEventListener("change", () => bot.configure({ riskPct: +selRisk.value }));
+    selTrend.addEventListener("change", () => {
+      bot.configure({ trendTf: selTrend.value });
+      $("#bot-bt-out").innerHTML = "";
+    });
     selStrat.addEventListener("change", () => {
       const st = STRATEGIES[selStrat.value];
       const patch = { strategy: selStrat.value, ...st.tf ? { tf: st.tf } : {} };
