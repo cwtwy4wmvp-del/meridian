@@ -101,6 +101,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       <button id="tg-sma" class="tbtn flex items-center gap-1.5 h-8 px-2.5 rounded-md text-mute hover:text-fg hover:bg-ink-800 shrink-0" aria-pressed="true" title="200-period simple moving average">
         <span class="w-3 h-0.5 rounded bg-sma"></span>SMA 200
       </button>
+      <button id="tg-ema20" class="tbtn flex items-center gap-1.5 h-8 px-2.5 rounded-md text-mute hover:text-fg hover:bg-ink-800 shrink-0" aria-pressed="false" title="20-period exponential moving average (the pullback line the session bots use)">
+        <span class="w-3 h-0.5 rounded" style="background:#e2e8f0"></span>EMA 20
+      </button>
       <button id="tg-ema200" class="tbtn flex items-center gap-1.5 h-8 px-2.5 rounded-md text-mute hover:text-fg hover:bg-ink-800 shrink-0" aria-pressed="false" title="200-period exponential moving average (the line the Price vs EMA 200 bot uses)">
         <span class="w-3 h-0.5 rounded" style="background:#38bdf8"></span>EMA 200
       </button>
@@ -252,6 +255,31 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       contractSize: 1e5,
       baseVolume: 1100
     },
+    // ── Indices ───────────────────────────────────────────────
+    // US500 trades the US cash session (09:30–16:00 New York). On the free Twelve Data
+    // plan its prices come from SPY, the ETF that tracks the S&P 500 (about 1/10 of the
+    // index level); after an upgrade it can use the SPX index itself (see setUs500Source).
+    // Sized in units of 0.1, like an index CFD.
+    {
+      id: "US500",
+      display: "US500",
+      name: "S&P 500 \xB7 SPY ETF prices",
+      group: "Indices",
+      assetClass: "stock",
+      td: "SPY",
+      source: "spy",
+      base: "US500",
+      quote: "USD",
+      price: 680,
+      annualVol: 0.16,
+      decimals: 2,
+      tickSize: 0.01,
+      pipSize: 0.01,
+      spread: 0.05,
+      contractSize: 1,
+      unitStep: 0.1,
+      baseVolume: 9e5
+    },
     // ── Stocks (US) ───────────────────────────────────────────
     {
       id: "AAPL",
@@ -323,6 +351,12 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
   ];
   var SYMBOL_MAP = new Map(SYMBOLS.map((s) => [s.id, s]));
+  function setUs500Source(src) {
+    const s = SYMBOL_MAP.get("US500");
+    if (src === "spx") Object.assign(s, { source: "spx", td: "SPX", name: "S&P 500 index", price: 6800, spread: 0.5 });
+    else Object.assign(s, { source: "spy", td: "SPY", name: "S&P 500 \xB7 SPY ETF prices", price: 680, spread: 0.05 });
+    return s;
+  }
   function getSymbol(id) {
     const s = SYMBOL_MAP.get(id);
     if (!s) throw new Error(`Unknown symbol: ${id}`);
@@ -841,6 +875,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var TD_BASE = "https://api.twelvedata.com";
   var USAGE_KEY = "meridian.td.usage.v1";
   function tdSymbol(sym) {
+    if (sym.td) return sym.td;
     return sym.assetClass === "stock" ? sym.id : `${sym.base}/${sym.quote}`;
   }
   var TD_INTERVAL = { "5m": "5min", "15m": "15min", "1h": "1h", "4h": "4h" };
@@ -1159,9 +1194,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       return () => this._quoteSubs.delete(cb);
     }
     // ── live bars ────────────────────────────────────────────
-    subscribeBars(id, tfId, cb) {
+    /** opts.closeOnly: only fetch once the forming candle has closed (saves credits for bots). */
+    subscribeBars(id, tfId, cb, opts = {}) {
       getSymbol(id);
-      const sub = { id, tf: tfId, cb };
+      const sub = { id, tf: tfId, cb, closeOnly: !!opts.closeOnly };
       this._barSubs.add(sub);
       this._kick();
       return () => this._barSubs.delete(sub);
@@ -1170,6 +1206,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     _subscribed(key) {
       for (const s of this._barSubs) if (`${s.id}|${s.tf}` === key) return true;
       return false;
+    }
+    /** For close-only subscriptions: has the newest cached candle closed (plus 20 s for the feed)? Any normal subscriber on the same key polls as usual. */
+    _closeDue(key, tfId, t) {
+      for (const s of this._barSubs) if (`${s.id}|${s.tf}` === key && !s.closeOnly) return true;
+      const bars = this._hist.get(key)?.bars, last = bars?.[bars.length - 1];
+      const sec = { "5m": 300, "15m": 900, "1h": 3600, "4h": 14400 }[tfId] || 60;
+      return !last || t >= last.time + sec + 20;
     }
     _kick() {
       if (this.autoStart) setTimeout(() => this._loop(), 0);
@@ -1189,6 +1232,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         if (this._pollBusy.has(key) || !this._hist.get(key)?.bars) continue;
         if (!this.isMarketOpen(sub.id, t)) continue;
         if (t - (this._pollAt.get(key) || 0) < this.pollSec) continue;
+        if (sub.closeOnly && !this._closeDue(key, sub.tf, t)) continue;
         this._poll(sub.id, sub.tf);
       }
       if (this._quoteBusy.size || this.client.pending) return;
@@ -1306,14 +1350,14 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   function loadFeedSettings() {
     try {
       const f = JSON.parse(localStorage.getItem(FEED_KEY) || "{}");
-      return { mode: f.mode === "live" ? "live" : "sim", apiKey: typeof f.apiKey === "string" ? f.apiKey : "" };
+      return { mode: f.mode === "live" ? "live" : "sim", apiKey: typeof f.apiKey === "string" ? f.apiKey : "", us500: f.us500 === "spx" ? "spx" : "spy" };
     } catch {
-      return { mode: "sim", apiKey: "" };
+      return { mode: "sim", apiKey: "", us500: "spy" };
     }
   }
   function saveFeedSettings(f) {
     try {
-      localStorage.setItem(FEED_KEY, JSON.stringify({ mode: f.mode, apiKey: f.apiKey }));
+      localStorage.setItem(FEED_KEY, JSON.stringify({ mode: f.mode, apiKey: f.apiKey, us500: f.us500 === "spx" ? "spx" : "spy" }));
       return true;
     } catch {
       return false;
@@ -1321,6 +1365,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   }
   function createProvider(opts = {}) {
     const feed = opts.feed;
+    setUs500Source(feed?.us500);
     if (feed?.mode === "live" && feed.apiKey) {
       return new LiveProvider({ client: createTwelveDataClient({ apiKey: feed.apiKey }) });
     }
@@ -1401,6 +1446,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         <label class="mt-2 flex items-center gap-2 text-[13px] text-mute"><input id="dd-show" type="checkbox" class="accent-[#3d84f7]"> Show key</label>
         <p class="mt-2 text-[13px] text-dim leading-relaxed">No key yet? Sign up free at <a href="https://twelvedata.com/register" target="_blank" rel="noopener" class="text-accent underline">twelvedata.com/register</a>, then copy it from the API keys page. It's saved on this device only and sent only to Twelve Data.</p>
       </div>
+      <div class="px-5 pt-4">
+        <label for="dd-us500" class="block text-[13px] text-mute mb-1.5">US500 prices from</label>
+        <select id="dd-us500" class="w-full h-11 px-2 rounded-md bg-ink-900 border border-ink-600 text-fg text-[16px]">
+          <option value="spy">SPY ETF (free plan; about 1/10 of the index level)</option>
+          <option value="spx">SPX index (paid plan, e.g. Grow)</option></select>
+        <p class="mt-1.5 text-[12px] text-dim">Stop any US500 bot before switching: its prices change scale.</p>
+      </div>
       <div id="dd-usage" class="mx-5 mt-4 p-3 rounded-lg bg-ink-900 text-[13px] text-mute"></div>
       <p id="dd-err" class="mx-5 mt-3 text-[13px] text-down" hidden></p>
       <div class="flex gap-2 justify-end px-5 py-4">
@@ -1440,6 +1492,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const f = loadFeedSettings();
       form.querySelector(`input[name=mode][value=${f.mode}]`).checked = true;
       key.value = f.apiKey;
+      wrap.querySelector("#dd-us500").value = f.us500;
       errEl.hidden = true;
       syncMode();
       renderUsage();
@@ -1471,7 +1524,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         key.focus();
         return;
       }
-      if (!saveFeedSettings({ mode: mode(), apiKey: k })) {
+      if (!saveFeedSettings({ mode: mode(), apiKey: k, us500: wrap.querySelector("#dd-us500").value })) {
         errEl.textContent = "This browser won\u2019t let the app save settings (private browsing?).";
         errEl.hidden = false;
         return;
@@ -1563,6 +1616,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
   };
   var INDICATORS = [
+    { id: "ema20", label: "EMA 20", period: 20, make: () => new LiveEMA(20), color: "#e2e8f0", storeKey: "showEMA20" },
     { id: "ema50", label: "EMA 50", period: 50, make: () => new LiveEMA(50), color: "#f2a93b", storeKey: "showEMA" },
     { id: "sma200", label: "SMA 200", period: 200, make: () => new LiveSMA(200), color: "#a98bfa", storeKey: "showSMA" },
     { id: "ema200", label: "EMA 200", period: 200, make: () => new LiveEMA(200), color: "#38bdf8", storeKey: "showEMA200" }
@@ -1624,8 +1678,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const budget = account * riskPct / 100;
     let units, qtyLabel, belowMin = false;
     if (sym.assetClass === "stock") {
-      units = perUnit > 0 ? Math.floor(budget / perUnit + 1e-6) : 0;
-      qtyLabel = `${units.toLocaleString("en-US")} share${units === 1 ? "" : "s"}`;
+      const step = sym.unitStep || 1;
+      units = perUnit > 0 ? Math.round(Math.floor(budget / perUnit / step + 1e-6) * step * 1e3) / 1e3 : 0;
+      qtyLabel = sym.unitStep ? `${units.toFixed(1)} units` : `${units.toLocaleString("en-US")} share${units === 1 ? "" : "s"}`;
     } else {
       let lots = perUnit > 0 ? Math.floor(budget / perUnit / sym.contractSize * 100 + 1e-6) / 100 : 0;
       if (lots < 0.01) {
@@ -1939,6 +1994,319 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   };
   var utcDay2 = dayOf;
 
+  // js/bot/us500.js
+  var US500_DEFAULTS = {
+    htfEmaFast: 50,
+    htfEmaSlow: 200,
+    adxLen: 14,
+    adxMin: 20,
+    emaPullback: 20,
+    rsiLen: 14,
+    rsiBuy: 45,
+    rsiSell: 55,
+    rsiLookback: 5,
+    touchAtr: 0.25,
+    pullbackLookback: 3,
+    swing: 10,
+    swingPad: 0.1,
+    maxStopAtr: 3,
+    entryStart: "09:45",
+    entryEnd: "15:30",
+    sessionExit: "15:50",
+    maxTradesPerDay: 2,
+    dailyLossPct: 2,
+    bigCandleAtr: 2,
+    chaseAtr: 1,
+    newsBefore: 15,
+    newsAfter: 45,
+    nfpUntil: "10:30",
+    fomc: true,
+    newsDates: ""
+  };
+  var US500_FIELDS = [
+    ["htfEmaFast", "1H fast EMA", 5, 400],
+    ["htfEmaSlow", "1H slow EMA", 10, 400],
+    ["adxLen", "1H ADX length", 5, 50],
+    ["adxMin", "ADX minimum", 0, 60],
+    ["emaPullback", "15m pullback EMA", 5, 100],
+    ["rsiLen", "RSI length", 2, 50],
+    ["rsiBuy", "RSI buy below", 5, 50],
+    ["rsiSell", "RSI sell above", 50, 95],
+    ["rsiLookback", "RSI look-back (candles)", 1, 20],
+    ["pullbackLookback", "Pullback look-back (candles)", 1, 10],
+    ["touchAtr", "Pullback touch (\xD7 ATR)", 0, 2],
+    ["swing", "Stop swing (candles)", 3, 40],
+    ["swingPad", "Stop padding (\xD7 ATR)", 0, 2],
+    ["maxStopAtr", "Max stop (\xD7 ATR)", 0.5, 10],
+    ["bigCandleAtr", "Skip candle over (\xD7 ATR)", 0.5, 10],
+    ["chaseAtr", "Skip close past EMA by (\xD7 ATR)", 0.2, 10],
+    ["maxTradesPerDay", "Max trades a day", 1, 10],
+    ["dailyLossPct", "Daily loss limit %", 0.5, 10],
+    ["newsBefore", "News pause before (min)", 0, 120],
+    ["newsAfter", "News pause after (min)", 0, 240]
+  ];
+  var FOMC_DAYS = [
+    "2026-01-28",
+    "2026-03-18",
+    "2026-04-29",
+    "2026-06-17",
+    "2026-07-29",
+    "2026-09-16",
+    "2026-10-28",
+    "2026-12-09",
+    "2027-01-27",
+    "2027-03-17",
+    "2027-04-28",
+    "2027-06-09",
+    "2027-07-28",
+    "2027-09-15",
+    "2027-11-17"
+  ];
+  var US500_SKIP = {
+    session: "outside the entry window (09:45\u201315:30 New York)",
+    news: "paused around a major US news release",
+    data: "candles are missing (gap in the data)",
+    trend: "the 1H trend is unclear",
+    adx: "the 1H trend is too weak (ADX at or below the minimum)",
+    pullback: "no pullback to the EMA 20 yet",
+    rsi: "RSI has not cooled off yet",
+    candle: "no confirmation candle yet",
+    bigCandle: "the signal candle was too big (chasing)",
+    chased: "price closed too far past the EMA 20 (chasing)",
+    wideStop: "the stop would be too far away"
+  };
+  var toMin = (hhmm) => {
+    const [h, m] = String(hhmm).split(":").map(Number);
+    return (h || 0) * 60 + (m || 0);
+  };
+  var pad2 = (n) => String(n).padStart(2, "0");
+  var fmtMin = (m) => `${pad2(Math.floor(m / 60))}:${pad2(m % 60)}`;
+  function us500Params(p = {}) {
+    const out = { ...US500_DEFAULTS };
+    for (const [k, , lo, hi] of US500_FIELDS) {
+      const v = Number(p[k]);
+      if (Number.isFinite(v)) out[k] = Math.min(hi, Math.max(lo, v));
+    }
+    for (const k of ["entryStart", "entryEnd", "sessionExit", "nfpUntil"]) if (/^\d{1,2}:\d{2}$/.test(p[k] || "")) out[k] = p[k];
+    if (typeof p.newsDates === "string") out.newsDates = p.newsDates;
+    if (typeof p.fomc === "boolean") out.fomc = p.fomc;
+    return out;
+  }
+  function nyClock(t) {
+    const { minutes, dayIndex, dow } = nyParts(t);
+    const d = new Date(dayIndex * 864e5);
+    return { minutes, dow, date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`, day: d.getUTCDate() };
+  }
+  function parseNewsDates(text) {
+    const out = [];
+    for (const m of String(text || "").matchAll(/(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2}))?/g)) out.push({ date: m[1], minute: toMin(m[2] || "08:30") });
+    return out;
+  }
+  function newsBlock(t, P, userNews = parseNewsDates(P.newsDates)) {
+    const { minutes, date, dow, day } = nyClock(t);
+    const near = (m) => minutes >= m - P.newsBefore && minutes <= m + P.newsAfter;
+    if (P.fomc && FOMC_DAYS.includes(date) && near(14 * 60)) return "FOMC rate decision (14:00 New York)";
+    if (dow === 5 && day <= 7 && minutes < toMin(P.nfpUntil)) return `US jobs report morning (paused until ${P.nfpUntil} New York)`;
+    for (const n of userNews) if (n.date === date && near(n.minute)) return `your news time ${n.date} ${fmtMin(n.minute)} New York`;
+    return null;
+  }
+  function us500Context(htf, P) {
+    const closes = htf.map((b) => b.close);
+    const e50 = ema(closes, P.htfEmaFast), e200 = ema(closes, P.htfEmaSlow), ax = adx(htf, P.adxLen);
+    const trend = htf.map((b, k) => e50[k] == null || e200[k] == null ? 0 : b.close > e50[k] && e50[k] > e200[k] ? 1 : b.close < e50[k] && e50[k] < e200[k] ? -1 : 0);
+    const ends = htf.map((b, k) => k + 1 < htf.length ? Math.min(htf[k + 1].time, b.time + 3600) : b.time + 3600);
+    return {
+      trend,
+      adx: ax,
+      e50,
+      e200,
+      closes,
+      finishedBy(t) {
+        let lo = 0, hi = htf.length - 1, ans = -1;
+        while (lo <= hi) {
+          const m = lo + hi >> 1;
+          if (ends[m] <= t) {
+            ans = m;
+            lo = m + 1;
+          } else hi = m - 1;
+        }
+        return ans;
+      }
+    };
+  }
+  var atrSeries2 = (bars) => bars.map((_, i) => atr(bars, i, 14));
+  function us500Indicators(bars, tfSec, htf, sym, params) {
+    const P = us500Params(params), n = bars.length;
+    const closes = bars.map((b) => b.close);
+    const e20 = ema(closes, P.emaPullback), r = rsi(closes, P.rsiLen), atrs = atrSeries2(bars);
+    const ctx = htf?.length ? us500Context(htf, P) : null;
+    const userNews = parseNewsDates(P.newsDates);
+    const signal = new Array(n).fill(0), plan = new Array(n).fill(null), bias = new Array(n).fill(0);
+    const why = new Array(n).fill(null), adxAt = new Array(n).fill(null);
+    const start = toMin(P.entryStart), end = toMin(P.entryEnd);
+    for (let i = Math.max(P.swing, P.rsiLookback, P.pullbackLookback); i < n; i++) {
+      const b = bars[i], closeT = b.time + tfSec, a = atrs[i];
+      const k = ctx ? ctx.finishedBy(closeT) : -1;
+      const dir = k >= 0 ? ctx.trend[k] : 0;
+      bias[i] = dir;
+      adxAt[i] = k >= 0 ? ctx.adx[k] : null;
+      const block = (w) => {
+        why[i] = w;
+      };
+      const { minutes } = nyClock(closeT);
+      if (minutes < start || minutes > end) {
+        block("session");
+        continue;
+      }
+      if (newsBlock(closeT, P, userNews)) {
+        block("news");
+        continue;
+      }
+      const prev = bars[i - 1];
+      if (nyClock(prev.time).date === nyClock(b.time).date && b.time - prev.time !== tfSec) {
+        block("data");
+        continue;
+      }
+      if (!dir) {
+        block("trend");
+        continue;
+      }
+      if (!(adxAt[i] > P.adxMin)) {
+        block("adx");
+        continue;
+      }
+      if (e20[i] == null || !(a > 0)) {
+        block("data");
+        continue;
+      }
+      let touched = false, cooled = false;
+      for (let j = i - P.pullbackLookback + 1; j <= i; j++) {
+        if (e20[j] != null && (dir > 0 ? bars[j].low <= e20[j] + P.touchAtr * a : bars[j].high >= e20[j] - P.touchAtr * a)) touched = true;
+      }
+      for (let j = i - P.rsiLookback + 1; j <= i; j++) if (r[j] != null && (dir > 0 ? r[j] < P.rsiBuy : r[j] > P.rsiSell)) cooled = true;
+      if (!touched) {
+        block("pullback");
+        continue;
+      }
+      if (!cooled) {
+        block("rsi");
+        continue;
+      }
+      const confirms = dir > 0 ? b.close > b.open && b.close > e20[i] : b.close < b.open && b.close < e20[i];
+      if (!confirms) {
+        block("candle");
+        continue;
+      }
+      if (b.high - b.low > P.bigCandleAtr * a) {
+        block("bigCandle");
+        continue;
+      }
+      if ((b.close - e20[i]) * dir > P.chaseAtr * a) {
+        block("chased");
+        continue;
+      }
+      let ext = dir > 0 ? Infinity : -Infinity;
+      for (let j = i - P.swing + 1; j <= i; j++) ext = dir > 0 ? Math.min(ext, bars[j].low) : Math.max(ext, bars[j].high);
+      const stop = ext - dir * P.swingPad * a;
+      if ((b.close - stop) * dir > P.maxStopAtr * a || (b.close - stop) * dir <= 0) {
+        block("wideStop");
+        continue;
+      }
+      signal[i] = dir;
+      plan[i] = { stop, split: true };
+    }
+    const exitMin = toMin(P.sessionExit);
+    const rules = {
+      killPct: P.dailyLossPct,
+      maxPerDay: P.maxTradesPerDay,
+      noStaleEntry: true,
+      // close anything still open on the candle that reaches the session exit time
+      exitDue: (barTime, tf) => {
+        const c = nyClock(barTime + tf).minutes, o = nyClock(barTime).minutes;
+        return o < exitMin && c >= exitMin;
+      }
+    };
+    return { signal, plan, bias, why, adx: adxAt, fast: e20, rsi: r, atr: atrs, noReverse: true, noTrendExit: true, rules, ctx, params: P };
+  }
+  function usSessionOf(t) {
+    const m = nyClock(t).minutes;
+    return m < 11 * 60 ? "Open (09:30\u201311:00)" : m < 14 * 60 ? "Midday (11:00\u201314:00)" : "Close (14:00\u201316:00)";
+  }
+  function sessionStatus(t, P = US500_DEFAULTS) {
+    const { minutes, dow } = nyClock(t);
+    const weekday = dow >= 1 && dow <= 5;
+    if (weekday && minutes >= 570 && minutes < 960) {
+      const phase = minutes < toMin(P.entryStart) ? "opening minutes (no entries yet)" : minutes <= toMin(P.entryEnd) ? "entries allowed" : "closing (no new entries)";
+      return { open: true, text: `US cash session OPEN \xB7 ${phase}` };
+    }
+    return { open: false, text: "US cash session CLOSED \xB7 opens 09:30 New York" };
+  }
+  function rStats(trades, startBalance) {
+    const rOf = (t) => t.risk > 0 ? t.pnl / t.risk : 0;
+    const wins = trades.filter((t) => t.pnl > 0);
+    const grossWin = wins.reduce((s, t) => s + t.pnl, 0), grossLoss = -trades.filter((t) => t.pnl <= 0).reduce((s, t) => s + t.pnl, 0);
+    let peak = startBalance, maxDD = 0;
+    for (const t of trades) {
+      peak = Math.max(peak, t.balance);
+      maxDD = Math.max(maxDD, (peak - t.balance) / peak);
+    }
+    const bySession = /* @__PURE__ */ new Map();
+    for (const t of trades) {
+      const k = usSessionOf(t.entryTime);
+      const s = bySession.get(k) || { count: 0, wins: 0, r: 0, pnl: 0 };
+      s.count++;
+      if (t.pnl > 0) s.wins++;
+      s.r += rOf(t);
+      s.pnl += t.pnl;
+      bySession.set(k, s);
+    }
+    return {
+      count: trades.length,
+      winRate: trades.length ? wins.length / trades.length : 0,
+      totalR: trades.reduce((s, t) => s + rOf(t), 0),
+      avgR: trades.length ? trades.reduce((s, t) => s + rOf(t), 0) / trades.length : 0,
+      profitFactor: grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : 0,
+      maxDrawdownPct: maxDD * 100,
+      bySession,
+      rOf
+    };
+  }
+  function explainUs500(bars, sym, cfg, tfSec, htf, acct, nowT, ind) {
+    const P = ind.params;
+    const px = (v) => v.toFixed(sym.decimals);
+    const i = bars.length - 1, b = bars[i];
+    const lines = [];
+    if (!htf?.length) return "Loading the 1H history it needs for the trend\u2026";
+    const closeT = b.time + tfSec;
+    const dir = ind.bias[i], ax = ind.adx[i];
+    const k = ind.ctx.finishedBy(closeT);
+    const trendTxt = dir > 0 ? "1H trend is UP (price > EMA 50 > EMA 200), so it only buys." : dir < 0 ? "1H trend is DOWN (price < EMA 50 < EMA 200), so it only sells." : "1H trend is unclear, so it waits.";
+    lines.push(`${trendTxt} ADX ${ax != null ? ax.toFixed(1) : "\u2014"} (needs above ${P.adxMin}).`);
+    if (k >= 0) lines.push(`1H: price ${px(ind.ctx.closes[k])}, EMA ${P.htfEmaFast} ${px(ind.ctx.e50[k])}, EMA ${P.htfEmaSlow} ${px(ind.ctx.e200[k])}.`);
+    lines.push(`15m: EMA ${P.emaPullback} ${ind.fast[i] != null ? px(ind.fast[i]) : "\u2014"}, RSI ${ind.rsi[i] != null ? ind.rsi[i].toFixed(1) : "\u2014"}.`);
+    const today = acct?.day === utcDay2(b.time);
+    if (acct?.killed && today) {
+      lines.unshift(`Daily loss limit (${P.dailyLossPct}%) reached: no more trades today.`);
+      return lines.join(" ");
+    }
+    if ((acct?.dayEntries || 0) >= P.maxTradesPerDay && today) {
+      lines.unshift(`Already took ${P.maxTradesPerDay} trades today: done until tomorrow.`);
+      return lines.join(" ");
+    }
+    if (nowT != null && sessionStatus(nowT, P).open && nowT - closeT > 2 * tfSec) {
+      lines.unshift("Data looks stale (no new candle for a while): it will not enter until fresh candles arrive.");
+      return lines.join(" ");
+    }
+    const news = nowT != null ? newsBlock(nowT, P) : null;
+    if (news) lines.unshift(`Paused for news: ${news}.`);
+    const w = ind.why[i];
+    if (dir && !news && w && w !== "trend") {
+      const wait = dir > 0 ? `Waiting for a dip to the EMA ${P.emaPullback} with RSI below ${P.rsiBuy}, then a green candle closing back above it.` : `Waiting for a bounce up to the EMA ${P.emaPullback} with RSI above ${P.rsiSell}, then a red candle closing back below it.`;
+      lines.push(`Last candle: ${US500_SKIP[w]}. ${wait}`);
+    }
+    return lines.join(" ");
+  }
+
   // js/bot/strategy.js
   function tradableBars(bars, sym) {
     return bars.filter((b) => isMarketOpen(sym.assetClass, b.time));
@@ -1983,6 +2351,19 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       needsHtf: true,
       tf: "15m",
       text: "Records the high and low from 00:00 to 06:45 UTC (the quiet Asian session). From 07:00 to 15:00 UTC it buys when a 15m candle closes at least 2 spreads ($0.50 on gold) above the Asian high, or sells below the Asian low, if the 4H trend agrees and 4H ADX is above 20. Skips tiny or already-stretched ranges, and does not chase: no entry if the breakout candle is over 2\xD7 the 15m ATR or closes more than 1\xD7 ATR past the level. One trade a day (so never again after a stop-out). Stop on the other side of the range; closes by 20:30 UTC."
+    },
+    us500: {
+      id: "us500",
+      name: "US500 pullback (15m, 1H trend)",
+      short: "Pullback",
+      target: true,
+      split: true,
+      needsHtf: true,
+      fixedTrend: "1h",
+      tf: "15m",
+      risk: 0.5,
+      symbol: "US500",
+      text: "For US500 only. Trades the US cash session (entries 09:45\u201315:30 New York, which is 14:45\u201320:30 UK most of the year; it follows both countries' clock changes) and closes anything still open by 15:50. Buys only when the last finished 1H candle closes above its EMA 50, the EMA 50 is above the EMA 200 and 1H ADX is above 20; sells only in the mirror case. On 15m it waits for a pullback to the EMA 20 with RSI below 45 (above 55 for sells), then enters after a green (red) candle closes back above (below) it. Stop beyond the last 10 candles' swing. Each trade is split in half: half off at 1R with the stop moved to breakeven, the rest aims for 2R (spread and slippage included). Skips huge or overstretched candles, major US news (FOMC days, jobs-report mornings and any times you add), and missing or stale data. At most 2 trades a day; a 2% daily loss stops it for the day. Default risk 0.5%."
     }
   };
   var SESSION_TEXT = "Each trade is split in half: the first half takes profit at 1\xD7 the risk and the stop moves to breakeven, the second aims for 2\xD7. The risk, size, 1R, 2R and breakeven all include the spread and slippage, so 1R really pays 1% after costs and a stop-out costs about 1%. Closes by 20:00 UTC on Fridays. If the day's losses reach 2.5% it closes everything and stops until the next day.";
@@ -2001,8 +2382,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     return out;
   }
   var DEFAULT_BOT = { symbol: "XAUUSD", tf: "15m", riskPct: 1, startBalance: 1e4, strategy: "cross", trendTf: "4h" };
-  var htfFor = (cfg) => STRATEGIES[cfg.strategy]?.needsHtf && (cfg.trendTf || "4h") !== "off" ? cfg.trendTf || "4h" : null;
+  var htfFor = (cfg) => STRATEGIES[cfg.strategy]?.fixedTrend || (STRATEGIES[cfg.strategy]?.needsHtf && (cfg.trendTf || "4h") !== "off" ? cfg.trendTf || "4h" : null);
   function indicatorsFor(bars, strategy = "cross", tfSec = null, htf = null, sym = null, opts = {}) {
+    if (strategy === "us500") return us500Indicators(bars, tfSec || barSeconds(bars), htf, sym || {}, opts.params);
     if (strategy === "sessionPullback") return sessionPullbackIndicators(bars, tfSec || barSeconds(bars), htf, sym || {}, opts);
     if (strategy === "asianBreakout") return asianBreakoutIndicators(bars, tfSec || barSeconds(bars), htf, sym || {}, opts);
     const closes = bars.map((b) => b.close);
@@ -2130,6 +2512,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       target: p.target ?? null,
       units: p.units + (p.bankedUnits || 0),
       qtyLabel: p.qtyLabel,
+      risk: p.riskUSD,
       entryTime: p.entryTime,
       exitTime: time,
       reason,
@@ -2178,7 +2561,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     if (size.units <= 0 || size.riskUSD > acct.balance * (cfg.riskPct / 100) * 1.5) return null;
     let halfUnits = 0;
     if (tp1 != null) {
-      const step = sym.assetClass === "stock" ? 1 : 0.01 * sym.contractSize;
+      const step = sym.assetClass === "stock" ? sym.unitStep || 1 : 0.01 * sym.contractSize;
       halfUnits = Math.floor(size.units / 2 / step + 1e-9) * step;
     }
     acct.position = {
@@ -2253,12 +2636,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         acct.day = d;
         acct.dayStart = acct.balance;
         acct.killed = false;
+        acct.dayEntries = 0;
       }
     }
     events.push(...checkExits(acct, sym, b, q2usd));
     if (rules) {
       const tfSec = ind.tfSec || 900;
-      if (acct.position && timeExitDue(rules, b.time, tfSec)) {
+      if (acct.position && (timeExitDue(rules, b.time, tfSec) || rules.exitDue?.(b.time, tfSec))) {
         closePosition(acct, sym, roundTick(fill(sym, b.close, -acct.position.dir), sym), b.time, "time", q2usd);
         events.push({ type: "exit", trade: acct.trades[acct.trades.length - 1] });
       }
@@ -2273,8 +2657,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       }
       if (acct.killed) return events;
       const sig2 = ind.signal[i];
-      if (sig2 && !acct.position && !(rules.onePerDay && acct.lastEntryDay === utcDay2(b.time)) && !blocked(ind, sig2, events) && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) {
+      const stale = rules.noStaleEntry && ind.staleBefore != null && b.time + tfSec < ind.staleBefore;
+      if (sig2 && !acct.position && !stale && !(rules.onePerDay && acct.lastEntryDay === utcDay2(b.time)) && !(rules.maxPerDay && (acct.dayEntries || 0) >= rules.maxPerDay) && !blocked(ind, sig2, events) && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) {
         acct.lastEntryDay = utcDay2(b.time);
+        acct.dayEntries = (acct.dayEntries || 0) + 1;
         events.push({ type: "entry", position: { ...acct.position } });
       }
       return events;
@@ -2298,7 +2684,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     if (!acct.position && !blocked(ind, sig, events) && openPosition(acct, sym, sig, bars, i, cfg, q2usd)) events.push({ type: "entry", position: { ...acct.position } });
     return events;
   }
-  function explainWaiting(bars, sym, cfg, position, tfSec, htf = null, acct = null) {
+  function explainWaiting(bars, sym, cfg, position, tfSec, htf = null, acct = null, nowT = null) {
     const n = bars.length;
     const strategy = cfg.strategy || "cross";
     const px = (v) => v.toFixed(sym.decimals);
@@ -2309,6 +2695,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       }
       return `In a ${dir} trade: it closes at the stop${position.target != null ? " or the target" : ""}${strategy === "pullback" ? ", or if the 4H trend turns" : " or on the opposite signal"}.`;
     }
+    if (strategy === "us500") return bars.length > 3 ? explainUs500(bars, sym, cfg, tfSec || 900, htf, acct, nowT, indicatorsFor(bars, "us500", tfSec || 900, htf, sym, { params: cfg.params })) : "Waiting for candles\u2026";
     if (strategy === "sessionPullback" || strategy === "asianBreakout") return explainSession(bars, sym, cfg, tfSec || 900, htf, acct, strategy, px);
     if (n < STRATEGY.slow + 2) return `Needs ${STRATEGY.slow} candles of history before it can trade.`;
     const ind = indicatorsFor(bars, strategy, tfSec);
@@ -2395,7 +2782,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   function backtest(allBars, sym, cfg, q2usd, htfBars = null) {
     const bars = tradableBars(allBars, sym);
     const acct = newAccount(cfg.startBalance);
-    const ind = indicatorsFor(bars, cfg.strategy, TF_SEC[cfg.tf], htfBars ? tradableBars(htfBars, sym) : null, sym, { trendTf: cfg.trendTf });
+    const ind = indicatorsFor(bars, cfg.strategy, TF_SEC[cfg.tf], htfBars ? tradableBars(htfBars, sym) : null, sym, { trendTf: cfg.trendTf, params: cfg.params });
     ind.tfSec = TF_SEC[cfg.tf];
     const equity = [];
     for (let i = 1; i < bars.length; i++) {
@@ -2418,7 +2805,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var KEY = "meridian.bot.v1";
   var LIST_KEY = "meridian.bots.v1";
   var MAX_TRADES = 500;
-  var MAX_BOTS = 4;
+  var MAX_BOTS = 6;
   var keyFor = (id) => id === "main" ? KEY : `${KEY}.${id}`;
   function load(storage, key) {
     try {
@@ -2439,7 +2826,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const htfSec = () => TREND_TF[htfFor(state.cfg)]?.sec || 14400;
     async function loadHtf() {
       htf = await provider.getHistory(state.cfg.symbol, htfFor(state.cfg));
-      htfBucket = Math.floor(provider.now() / htfSec());
+      htfBucket = bucketStart(sym().assetClass, provider.now(), htfSec());
     }
     const listeners = /* @__PURE__ */ new Set();
     const save = () => {
@@ -2503,8 +2890,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       if (start2 < 0) return 0;
       start2 = Math.max(1, start2);
       const tfSec = provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec;
-      const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, needsHtf() && htf ? tradableBars(htf, s) : null, s, { trendTf: state.cfg.trendTf });
+      const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, needsHtf() && htf ? tradableBars(htf, s) : null, s, { trendTf: state.cfg.trendTf, params: state.cfg.params });
       ind.tfSec = tfSec;
+      ind.staleBefore = provider.now() - 2 * tfSec;
       ind.blockDir = (dir) => peers().find((o) => o.id !== id && o.cfg.symbol === state.cfg.symbol && o.position && o.position.dir === -dir)?.label || null;
       let n = 0;
       for (let i = start2; i < tb.length; i++) {
@@ -2521,7 +2909,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const last = bars[bars.length - 1];
       if (last && bar.time === last.time) bars[bars.length - 1] = bar;
       else if (!last || bar.time > last.time) {
-        if (needsHtf() && Math.floor(bar.time / htfSec()) > htfBucket) loadHtf().then(() => {
+        if (needsHtf() && bucketStart(sym().assetClass, bar.time, htfSec()) > htfBucket) loadHtf().then(() => {
           processClosed();
           save();
           emit();
@@ -2568,7 +2956,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         const n = processClosed();
         if (n > 1) note(`Caught up on ${n} bars that closed while the app was shut`);
       }
-      unsub = provider.subscribeBars(state.cfg.symbol, state.cfg.tf, onBar);
+      unsub = provider.subscribeBars(state.cfg.symbol, state.cfg.tf, onBar, { closeOnly: state.cfg.strategy === "us500" });
       status = "running";
       save();
       emit();
@@ -2587,7 +2975,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       get label() {
         const tf = provider.listTimeframes().find((t) => t.id === state.cfg.tf)?.label ?? state.cfg.tf;
         const st = state.cfg.strategy && state.cfg.strategy !== "cross" ? ` \xB7 ${STRATEGIES[state.cfg.strategy]?.short}` : "";
-        const tt = STRATEGIES[state.cfg.strategy]?.needsHtf ? ` \xB7 ${(state.cfg.trendTf || "4h") === "off" ? "no HTF" : `${trendLabel(state.cfg.trendTf)} trend`}` : "";
+        const tt = STRATEGIES[state.cfg.strategy]?.fixedTrend ? " \xB7 1H trend" : STRATEGIES[state.cfg.strategy]?.needsHtf ? ` \xB7 ${(state.cfg.trendTf || "4h") === "off" ? "no HTF" : `${trendLabel(state.cfg.trendTf)} trend`}` : "";
         return `${sym().display} \xB7 ${tf}${st}${tt}`;
       },
       get enabled() {
@@ -2635,7 +3023,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
             state.acct.position,
             provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec,
             needsHtf() && htf ? tradableBars(htf, sym()) : null,
-            state.acct
+            state.acct,
+            provider.now()
           );
         } catch {
           return null;
@@ -2653,8 +3042,25 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           openPnl: open,
           equity: state.acct.balance + open,
           lastPrice: last?.close ?? null,
-          stats: stats(state.acct.trades, state.acct.startBalance)
+          stats: stats(state.acct.trades, state.acct.startBalance),
+          day: state.acct.day ?? null,
+          dayStart: state.acct.dayStart ?? null,
+          dayEntries: state.acct.dayEntries || 0,
+          killed: !!state.acct.killed
         };
+      },
+      /** Latest indicator values on closed candles (for the US500 dashboard), or null. */
+      snapshot() {
+        if (bars.length < 3) return null;
+        try {
+          const s = sym(), tb = tradableBars(bars.slice(0, -1), s);
+          const tfSec = provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec;
+          const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, needsHtf() && htf ? tradableBars(htf, s) : null, s, { trendTf: state.cfg.trendTf, params: state.cfg.params });
+          const i = tb.length - 1;
+          return { time: tb[i]?.time, adx: ind.adx?.[i] ?? null, rsi: ind.rsi?.[i] ?? null, ema: ind.fast?.[i] ?? null, bias: ind.bias?.[i] ?? 0, why: ind.why?.[i] ?? null, hasHtf: !!htf };
+        } catch {
+          return null;
+        }
       },
       q2usd,
       onChange(fn) {
@@ -2852,6 +3258,21 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           <p id="bot-wait-text" class="text-fg mt-0.5"></p>
           <p id="bot-wait-time" class="text-dim text-[12px] mt-1"></p>
         </div>
+        <div id="us-dash" class="mt-3 p-3 rounded-lg bg-ink-900 border border-ink-700 text-[13px]" hidden>
+          <div class="flex items-center justify-between gap-2">
+            <span id="us-state" class="px-2 py-0.5 rounded text-[12px] font-bold tracking-wide"></span>
+            <span id="us-session" class="text-mute text-[12px] text-right"></span>
+          </div>
+          <div class="mt-2 grid grid-cols-3 gap-2 num">
+            <div><p class="text-[11px] text-dim">Trades today</p><p id="us-count" class="text-fg font-semibold"></p></div>
+            <div><p class="text-[11px] text-dim">P&amp;L today</p><p id="us-day" class="font-semibold"></p></div>
+            <div><p class="text-[11px] text-dim">1H trend</p><p id="us-trend" class="text-fg font-semibold"></p></div>
+            <div><p class="text-[11px] text-dim">1H ADX</p><p id="us-adx" class="text-fg font-semibold"></p></div>
+            <div><p class="text-[11px] text-dim">15m RSI</p><p id="us-rsi" class="text-fg font-semibold"></p></div>
+            <div><p class="text-[11px] text-dim">15m EMA 20</p><p id="us-ema" class="text-fg font-semibold"></p></div>
+          </div>
+          <p id="us-src" class="mt-2 text-[11px] text-dim"></p>
+        </div>
         <p class="mt-3 text-[13px] text-mute leading-relaxed">
           <span class="text-fg">Strategy:</span> <span id="bot-strat-text"></span>
           <span id="bot-strat-stop">Stop at ${STRATEGY.atrMult}\xD7 ATR(${STRATEGY.atrLen}).</span> Each trade risks a fixed % of the balance. Trades only on closed bars and pays a typical spread.
@@ -2876,6 +3297,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
             <option value="4h">4H trend (slower, fewer trades)</option>
             <option value="1h">1H trend (reacts faster, more trades)</option>
             <option value="off">Off: use this chart's EMA 50 / 200 (no ADX check)</option></select></label>
+        <details id="us-params" class="mt-2 rounded-lg border border-ink-700" hidden>
+          <summary class="cursor-pointer px-3 py-2.5 text-[13px] text-fg">US500 settings (all numbers editable)</summary>
+          <div id="us-fields" class="grid grid-cols-2 gap-2 px-3 pb-3"></div>
+        </details>
         <p id="bot-cfg-note" class="mt-1.5 text-[12px] text-dim"></p>
       </section>
 
@@ -2888,6 +3313,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           <div class="p-3 rounded-lg bg-ink-900"><p class="text-[12px] text-dim">Equity</p><p id="bot-eq" class="num text-[16px] font-semibold text-fg"></p></div>
         </div>
         <p id="bot-stats" class="mt-2 text-[13px] text-mute"></p>
+        <div id="bot-rstats"></div>
         <div id="bot-pos" class="mt-3"></div>
       </section>
 
@@ -2920,6 +3346,37 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     selSym.innerHTML = provider.listSymbols().map((s) => `<option value="${esc(s.id)}">${esc(s.display)}</option>`).join("");
     selTf.innerHTML = provider.listTimeframes().map((t) => `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("");
     let lastFocus = null, resetArmed = false;
+    const inputCls = "w-full h-10 px-2 rounded-md bg-ink-850 border border-ink-600 text-fg text-[16px] num";
+    $("#us-fields").innerHTML = US500_FIELDS.map(([k, label, lo, hi]) => `
+      <label class="block"><span class="block text-[11px] text-dim mb-0.5">${esc(label)}</span>
+        <input data-p="${k}" type="number" step="any" min="${lo}" max="${hi}" inputmode="decimal" class="${inputCls}"></label>`).join("") + [["entryStart", "Entries from (New York)"], ["entryEnd", "Entries until (New York)"], ["sessionExit", "Close all at (New York)"], ["nfpUntil", "Jobs-report pause until (NY)"]].map(([k, label]) => `<label class="block"><span class="block text-[11px] text-dim mb-0.5">${esc(label)}</span><input data-p="${k}" type="time" class="${inputCls}"></label>`).join("") + `<label class="col-span-2 flex items-center gap-2 text-[13px] text-mute"><input data-p="fomc" type="checkbox" class="accent-[#3d84f7]"> Pause around FOMC rate decisions (14:00 New York)</label>
+       <label class="col-span-2 block"><span class="block text-[11px] text-dim mb-0.5">Extra news times to avoid (New York time, one per line, e.g. 2026-12-10 08:30)</span>
+         <textarea data-p="newsDates" rows="3" class="w-full px-2 py-1.5 rounded-md bg-ink-850 border border-ink-600 text-fg text-[16px] num"></textarea></label>
+       <button type="button" id="us-defaults" class="col-span-2 h-9 rounded-md bg-ink-700 hover:bg-ink-600 text-fg text-[13px]">Back to the default settings</button>`;
+    const paramEls = [...wrap.querySelectorAll("[data-p]")];
+    function readParams() {
+      const p = {};
+      for (const el of paramEls) p[el.dataset.p] = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value;
+      return us500Params(p);
+    }
+    for (const el of paramEls) el.addEventListener("change", () => {
+      bot.configure({ params: readParams() });
+      $("#bot-bt-out").innerHTML = "";
+    });
+    $("#us-defaults").addEventListener("click", () => {
+      bot.configure({ params: us500Params({}) });
+      $("#bot-bt-out").innerHTML = "";
+      render();
+    });
+    function rBlock(trades, startBalance) {
+      if (!trades.length) return "";
+      const s = rStats(trades, startBalance);
+      const r = (x) => `${x > 0 ? "+" : x < 0 ? "\u2212" : ""}${Math.abs(x).toFixed(2)}R`;
+      const rows = [...s.bySession.entries()].map(([k, v]) => `<tr class="border-t border-ink-700"><td class="py-1 text-mute">${esc(k)}</td><td class="text-right num">${v.count}</td>
+      <td class="text-right num">${Math.round(v.wins / v.count * 100)}%</td><td class="text-right num ${tone(v.r)}">${r(v.r)}</td></tr>`).join("");
+      return `<p class="mt-2 text-[13px] text-mute num">Total ${r(s.totalR)} \xB7 average ${r(s.avgR)} a trade \xB7 profit factor ${Number.isFinite(s.profitFactor) ? s.profitFactor.toFixed(2) : "\u221E"} \xB7 max drawdown ${s.maxDrawdownPct.toFixed(1)}%</p>
+      <table class="mt-1 w-full text-[12px]"><thead><tr class="text-dim text-left"><th class="font-normal py-1">By session (New York)</th><th class="font-normal text-right">Trades</th><th class="font-normal text-right">Won</th><th class="font-normal text-right">Result</th></tr></thead><tbody>${rows}</tbody></table>`;
+    }
     function renderTabs() {
       const tabs = $("#bot-tabs");
       tabs.innerHTML = bots.list().map((b) => {
@@ -2938,7 +3395,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       }));
       tabs.querySelector("#bot-add")?.addEventListener("click", () => {
         const used = new Set(bots.list().map((b2) => b2.cfg.symbol));
-        const next = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "XAUUSD"].find((id) => !used.has(id)) || "EURUSD";
+        const next = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "XAUUSD", "US500"].find((id) => !used.has(id)) || "EURUSD";
         const b = bots.add({ symbol: next, tf: "4h" });
         if (b) {
           bot = b;
@@ -2972,6 +3429,37 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       err.hidden = !bot.error;
       if (bot.error) err.textContent = bot.error.code === 403 ? `${sym.display} isn't included in your data plan.` : bot.error.message || "Couldn\u2019t load prices.";
       button?.classList.toggle("bot-on", running);
+      const isUs = cfg.strategy === "us500";
+      $("#us-dash").hidden = !isUs;
+      $("#us-params").hidden = !isUs;
+      if (isUs) {
+        const P = us500Params(cfg.params);
+        const stEl = $("#us-state");
+        const state = !running ? ["STOPPED", "bg-ink-700 text-mute"] : bot.position ? ["ACTIVE", "bg-up/20 text-up"] : ["WAITING", "bg-gold/20 text-gold"];
+        stEl.textContent = state[0];
+        stEl.className = `px-2 py-0.5 rounded text-[12px] font-bold tracking-wide ${state[1]}`;
+        const now = provider.now ? provider.now() : Date.now() / 1e3;
+        $("#us-session").textContent = sessionStatus(now, P).text;
+        const today = a.day === utcDay2(now);
+        $("#us-count").textContent = `${today ? a.dayEntries : 0} / ${P.maxTradesPerDay}`;
+        const dayPnl = today && a.dayStart != null ? a.equity - a.dayStart : 0;
+        const dEl = $("#us-day");
+        dEl.textContent = `${money(dayPnl, true)}${today && a.killed ? " \xB7 limit hit" : ""}`;
+        dEl.className = `font-semibold ${tone(dayPnl)}`;
+        const snap = running ? bot.snapshot() : null;
+        $("#us-trend").textContent = !snap?.hasHtf ? "\u2014" : snap.bias > 0 ? "UP \xB7 buys" : snap.bias < 0 ? "DOWN \xB7 sells" : "Unclear";
+        $("#us-adx").textContent = snap?.adx != null ? `${snap.adx.toFixed(1)} ${snap.adx > P.adxMin ? "\u2713" : "\u2717"}` : "\u2014";
+        $("#us-rsi").textContent = snap?.rsi != null ? snap.rsi.toFixed(1) : "\u2014";
+        $("#us-ema").textContent = snap?.ema != null ? fmtPrice(sym, snap.ema) : "\u2014";
+        $("#us-src").textContent = sym.source === "spx" ? "Prices: S&P 500 index (SPX) from Twelve Data." : "Prices: SPY, the S&P 500 ETF (free plan). It is about 1/10 of the US500 level your broker shows, and moves the same in %. Signals and timing match; use % distances when you copy a trade.";
+        for (const el of paramEls) {
+          const v = P[el.dataset.p];
+          if (el.type === "checkbox") el.checked = !!v;
+          else if (document.activeElement !== el) el.value = v;
+          el.disabled = running || !!bot.position;
+        }
+        $("#us-defaults").disabled = running || !!bot.position;
+      }
       selSym.value = cfg.symbol;
       selTf.value = cfg.tf;
       selRisk.value = String(cfg.riskPct);
@@ -2979,15 +3467,19 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       selTrend.value = cfg.trendTf || "4h";
       const strat = STRATEGIES[selStrat.value];
       let stratText = selStrat.value === "asianBreakout" ? strat.text : strat.text.replace("gold", sym.display);
-      if (strat.needsHtf) {
+      if (strat.needsHtf && !strat.fixedTrend) {
         const tt = cfg.trendTf || "4h";
         stratText = tt === "off" ? stratText.replace(/the 4H trend/g, "the trend on this chart (EMA 50 / 200)").replace(/ and 4H ADX is above 20/, "").replace("4H trend", "trend") : stratText.replace(/4H/g, trendLabel(tt));
       }
-      $("#bot-strat-text").textContent = stratText + (strat.split ? ` ${SESSION_TEXT}` : "");
+      $("#bot-strat-text").textContent = stratText + (strat.split && !strat.symbol ? ` ${SESSION_TEXT}` : "");
       $("#bot-strat-stop").hidden = !!strat.target;
-      $("#bot-trend-wrap").hidden = !strat.needsHtf;
+      $("#bot-trend-wrap").hidden = !strat.needsHtf || !!strat.fixedTrend;
       const locked = running || !!bot.position;
       for (const s of [selSym, selTf, selRisk, selStrat, selTrend]) s.disabled = locked;
+      if (strat.symbol) {
+        selSym.disabled = true;
+        selTf.disabled = true;
+      }
       const extra = !provider.isSimulated && cfg.symbol !== view.symbol?.id;
       $("#bot-cfg-note").textContent = locked ? "Stop the bot to change these. Stopping closes any open trade." : extra ? "Tip: with live prices, a bot market different from your chart uses ~1 extra credit a minute." : "";
       $("#bot-bal").textContent = money(a.balance);
@@ -2999,6 +3491,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       op.textContent = bot.position ? money(a.openPnl, true) : "\u2014";
       op.className = `num text-[16px] font-semibold ${tone(bot.position ? a.openPnl : 0)}`;
       $("#bot-eq").textContent = money(a.equity);
+      $("#bot-rstats").innerHTML = isUs ? rBlock(bot.trades, a.startBalance) : "";
       $("#bot-stats").textContent = st.count ? `${st.count} closed trade${st.count === 1 ? "" : "s"} \xB7 ${(st.winRate * 100).toFixed(0)}% won \xB7 profit factor ${Number.isFinite(st.profitFactor) ? st.profitFactor.toFixed(2) : "\u221E"} \xB7 worst drop ${st.maxDrawdownPct.toFixed(1)}%` : `No closed trades yet. Good setups are rare: on ${provider.listTimeframes().find((t) => t.id === cfg.tf)?.label ?? cfg.tf} the first trade can take ${cfg.tf === "4h" ? "days or weeks" : cfg.tf === "1h" ? "a day or more" : "hours or days"}.`;
       const p = bot.position;
       $("#bot-pos").innerHTML = p ? `
@@ -3008,22 +3501,24 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
           <button id="bot-closenow" class="h-9 px-3 rounded-md bg-ink-700 hover:bg-ink-600 text-fg text-[13px]">Close now</button>
         </div>
         <p class="mt-1 text-[13px] text-mute num">Entry ${fmtPrice(sym, p.entry)} \xB7 Stop ${fmtPrice(sym, p.stop)}${p.tp1 != null ? p.tp1Done ? " (breakeven, half banked)" : ` \xB7 Half off ${fmtPrice(sym, p.tp1)}` : ""}${p.target != null ? ` \xB7 Target ${fmtPrice(sym, p.target)}` : ""} \xB7 Now ${fmtPrice(sym, a.lastPrice)} \xB7 Risk ${money(p.riskUSD)}</p>
+        ${isUs ? `<p class="text-[12px] text-mute num">Reward : risk 1 : 1 on the first half, 1 : 2 on the rest \xB7 stop ${(Math.abs(p.entry - (p.initialStop ?? p.stop)) / p.entry * 100).toFixed(2)}% away</p>` : ""}
         <p class="text-[12px] text-dim">Opened ${esc(when(p.entryTime))}</p>
       </div>` : "";
       $("#bot-closenow")?.addEventListener("click", () => bot.closeNow());
       const log = bot.log.slice(-8).reverse();
       $("#bot-log").innerHTML = log.length ? log.map((l) => `<li class="flex gap-2"><span class="text-dim whitespace-nowrap num shrink-0">${esc(when(l.time))}</span><span class="text-mute">${esc(l.text)}</span></li>`).join("") : '<li class="text-dim">Nothing yet. Tap Start bot.</li>';
       const trades = bot.trades.slice(-20).reverse();
-      $("#bot-trades").innerHTML = trades.length ? tradeTable(trades, sym) : '<p class="text-[13px] text-dim">None yet.</p>';
+      $("#bot-trades").innerHTML = trades.length ? tradeTable(trades, sym, isUs) : '<p class="text-[13px] text-dim">None yet.</p>';
     }
-    function tradeTable(trades, sym) {
+    function tradeTable(trades, sym, showR = false) {
+      const rTxt = (t) => showR && t.risk > 0 ? ` <span class="text-dim font-normal">${t.pnl >= 0 ? "+" : "\u2212"}${Math.abs(t.pnl / t.risk).toFixed(1)}R</span>` : "";
       return `<table class="stack w-full text-[13px]">
       <thead><tr class="text-dim text-left"><th class="py-1 font-normal">Closed</th><th class="font-normal">Side</th><th class="font-normal text-right">Entry \u2192 exit</th><th class="font-normal text-right">P&amp;L</th></tr></thead>
       <tbody>${trades.map((t) => `<tr class="border-t border-ink-700">
         <td class="py-1.5 text-mute whitespace-nowrap">${esc(when(t.exitTime))}</td>
         <td class="${t.side === "long" ? "text-up" : "text-down"}">${t.side === "long" ? "Long" : "Short"} <span class="text-dim">${t.partial ? "\xB7 \xBD banked " : ""}${{ stop: t.partial ? "\xB7 breakeven" : "\xB7 stop", manual: "\xB7 you", target: "\xB7 target", trend: "\xB7 trend", time: "\xB7 day end", kill: "\xB7 loss limit" }[t.reason] || ""}</span></td>
         <td class="text-right num text-mute whitespace-nowrap">${fmtPrice(sym, t.entry)} \u2192 ${fmtPrice(sym, t.exit)}</td>
-        <td class="text-right num font-medium ${tone(t.pnl)}">${money(t.pnl, true)}</td></tr>`).join("")}</tbody></table>`;
+        <td class="text-right num font-medium ${tone(t.pnl)}">${money(t.pnl, true)}${rTxt(t)}</td></tr>`).join("")}</tbody></table>`;
     }
     async function runBacktest() {
       const out = $("#bot-bt-out"), btn = $("#bot-bt");
@@ -3053,7 +3548,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const tf = provider.listTimeframes().find((t) => t.id === cfg.tf)?.label;
       const cell = (label, val, cls = "text-fg") => `<div class="p-2.5 rounded-lg bg-ink-900"><p class="text-[12px] text-dim">${label}</p><p class="num font-semibold ${cls}">${val}</p></div>`;
       return `
-      <p class="text-[13px] text-mute">${esc(STRATEGIES[cfg.strategy || "cross"].name)} \xB7 ${esc(sym.display)} \xB7 ${esc(tf)}${STRATEGIES[cfg.strategy]?.needsHtf ? ` \xB7 ${(cfg.trendTf || "4h") === "off" ? "trend filter off" : `${trendLabel(cfg.trendTf)} trend`}` : ""} \xB7 ${esc(yday(r.from))} \u2013 ${esc(yday(r.to))} \xB7 ${cfg.riskPct}% risk \xB7 ${provider.isSimulated ? "simulated prices" : "real prices"}</p>
+      <p class="text-[13px] text-mute">${esc(STRATEGIES[cfg.strategy || "cross"].name)} \xB7 ${esc(sym.display)} \xB7 ${esc(tf)}${STRATEGIES[cfg.strategy]?.fixedTrend ? " \xB7 1H trend" : STRATEGIES[cfg.strategy]?.needsHtf ? ` \xB7 ${(cfg.trendTf || "4h") === "off" ? "trend filter off" : `${trendLabel(cfg.trendTf)} trend`}` : ""} \xB7 ${esc(yday(r.from))} \u2013 ${esc(yday(r.to))} \xB7 ${cfg.riskPct}% risk \xB7 ${provider.isSimulated ? "simulated prices" : "real prices"}</p>
       <div class="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-2">
         ${cell("$10,000 became", money(end), tone(end - cfg.startBalance))}
         ${cell("Return", `${end >= cfg.startBalance ? "+" : "\u2212"}${Math.abs((end - cfg.startBalance) / cfg.startBalance * 100).toFixed(2)}%`, tone(end - cfg.startBalance))}
@@ -3063,8 +3558,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         ${cell("Worst drop", `${s.maxDrawdownPct.toFixed(1)}%`)}
       </div>
       <div class="bt-fig relative mt-3 h-[140px] rounded-lg bg-ink-900"><svg class="absolute inset-0 w-full h-full" role="img" aria-label="Demo balance over the test period"></svg></div>
-      <p class="mt-2 text-[12px] text-dim leading-relaxed">${s.count < 20 ? "Fewer than 20 trades is too few to judge a strategy: the result could easily be luck. Try a longer test with the 1H or 4H timeframe. " : ""}A good past result doesn't mean it will keep working.</p>
-      ${r.trades.length ? `<details class="mt-2"><summary class="cursor-pointer text-[13px] text-mute">All ${r.trades.length} test trades</summary><div class="mt-2">${tradeTable(r.trades.slice().reverse(), sym)}</div></details>` : ""}`;
+      <p class="mt-2 text-[12px] text-dim leading-relaxed">${s.count < 20 ? `Fewer than 20 trades is too few to judge a strategy: the result could easily be luck. ${cfg.strategy === "us500" ? "Let it run in demo to collect more trades. " : "Try a longer test with the 1H or 4H timeframe. "}` : ""}A good past result doesn't mean it will keep working.</p>
+      ${cfg.strategy === "us500" ? rBlock(r.trades, cfg.startBalance) : ""}
+      ${r.trades.length ? `<details class="mt-2"><summary class="cursor-pointer text-[13px] text-mute">All ${r.trades.length} test trades</summary><div class="mt-2">${tradeTable(r.trades.slice().reverse(), sym, cfg.strategy === "us500")}</div></details>` : ""}`;
     }
     function drawEquity(fig, eq, startBal) {
       const svg = fig?.querySelector("svg");
@@ -3115,8 +3611,28 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       } catch {
       }
     }
+    let posLines = [];
+    function positionLines() {
+      for (const l of posLines) {
+        try {
+          view.candles.removePriceLine(l);
+        } catch {
+        }
+      }
+      posLines = [];
+      const b = bots.list().find((x) => x.cfg.strategy === "us500" && x.position && view.symbol && x.cfg.symbol === view.symbol.id);
+      if (!b) return;
+      const p = b.position, line = (price, color, title, style = 0) => view.candles.createPriceLine({ price, color, lineWidth: 1, lineStyle: style, axisLabelVisible: true, title });
+      try {
+        posLines = [line(p.entry, "#c9ced9", `Bot ${p.dir > 0 ? "buy" : "sell"} entry`), line(p.stop, "#f2546b", p.tp1Done ? "Stop (breakeven)" : "Stop")];
+        if (p.tp1 != null && !p.tp1Done) posLines.push(line(p.tp1, "#1fc28e", "Take \xBD at 1R", 2));
+        if (p.target != null) posLines.push(line(p.target, "#1fc28e", "Target 2R"));
+      } catch {
+      }
+    }
     function markers() {
       asianLines();
+      positionLines();
       const mine = bots.list().filter((b) => view.symbol && b.cfg.symbol === view.symbol.id && b.cfg.tf === view.timeframe);
       if (!mine.length || !view.bars.length) {
         try {
@@ -3244,6 +3760,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const st = STRATEGIES[selStrat.value];
       const patch = { strategy: selStrat.value, ...st.tf ? { tf: st.tf } : {} };
       if (selStrat.value === "asianBreakout" && bot.cfg.symbol !== "XAUUSD" && !bot.cfg.symbol.match(/USD$/)) patch.symbol = "XAUUSD";
+      if (st.symbol) Object.assign(patch, { symbol: st.symbol, riskPct: st.risk ?? bot.cfg.riskPct, params: us500Params(bot.cfg.params) });
       bot.configure(patch);
       $("#bot-bt-out").innerHTML = "";
     });
@@ -3336,7 +3853,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     };
   }
   var KEY2 = "meridian.ui.v1";
-  var PERSISTED = ["symbol", "timeframe", "showEMA", "showSMA", "showEMA200", "showSessions", "demoMode", "collapsedGroups", "accountSize", "riskPct", "timeZone"];
+  var PERSISTED = ["symbol", "timeframe", "showEMA", "showSMA", "showEMA200", "showEMA20", "us500Setup", "showSessions", "demoMode", "collapsedGroups", "accountSize", "riskPct", "timeZone"];
   function loadPersisted() {
     try {
       return JSON.parse(localStorage.getItem(KEY2) || "{}");
@@ -3359,6 +3876,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   var GROUPS = [
     { id: "Metals", hours: "Sun 18:00 \u2013 Fri 17:00 ET \xB7 daily break 17:00\u201318:00" },
     { id: "Forex", hours: "Sun 17:00 \u2013 Fri 17:00 ET" },
+    { id: "Indices", hours: "US cash session: Mon \u2013 Fri 09:30 \u2013 16:00 ET (14:30 \u2013 21:00 UK most of the year)" },
     { id: "Stocks", hours: "Mon \u2013 Fri 09:30 \u2013 16:00 ET" }
   ];
   var BADGE = { metal: "bg-gold/15 text-gold", forex: "bg-accent/15 text-accent", stock: "bg-sma/15 text-sma" };
@@ -3603,6 +4121,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const toggles = [
       ["tg-ema", "showEMA"],
       ["tg-sma", "showSMA"],
+      ["tg-ema20", "showEMA20"],
       ["tg-ema200", "showEMA200"],
       ["tg-sessions", "showSessions"]
     ];
@@ -3639,7 +4158,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
          style="padding-left:max(14px,env(safe-area-inset-left,0px));padding-right:max(14px,env(safe-area-inset-right,0px))">
       <div class="flex items-baseline gap-3 min-w-0">
         <h1 class="font-display font-bold text-[24px] leading-none tracking-tight whitespace-nowrap">${esc(sym.display)}</h1>
-        <span class="text-mute text-[13px] truncate">${esc(sym.name)} \xB7 ${CLASS_LABEL[sym.assetClass]}</span>
+        <span class="text-mute text-[13px] truncate">${esc(sym.name)} \xB7 ${sym.group === "Indices" ? "Index" : CLASS_LABEL[sym.assetClass]}</span>
       </div>
       <div class="flex items-baseline gap-2.5 num">
         <span id="sh-price" class="font-display font-bold text-[24px] leading-none rounded px-1 -mx-1">\u2014</span>
@@ -4912,6 +5431,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     showEMA: true,
     showSMA: true,
     showEMA200: false,
+    showEMA20: false,
     showSessions: true,
     demoMode: false,
     activeTool: null,
@@ -4982,6 +5502,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     bots.resume();
     store.subscribe((s, prev) => {
       if (s.demoMode !== prev.demoMode) provider.setIgnoreMarketHours(s.demoMode);
+      if (s.symbol === "US500" && !s.us500Setup) store.set({ us500Setup: true, showEMA20: true, showEMA: true, showEMA200: true, timeframe: "15m" });
     });
     window.addEventListener("keydown", (e) => {
       const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
