@@ -907,7 +907,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   } = {}) {
     const queue = [];
     const sent = [];
-    let seq = 0, timer = null, blocked = null;
+    let seq = 0, timer = null, blocked2 = null;
     let pausedUntil = 0;
     const listeners = /* @__PURE__ */ new Set();
     function loadUsage() {
@@ -930,7 +930,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       if (usage.day !== d) {
         usage = { day: d, used: 0, limited: false };
         saveUsage();
-        if (blocked === "daily") blocked = null;
+        if (blocked2 === "daily") blocked2 = null;
       }
     }
     const emit = () => {
@@ -938,7 +938,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     };
     function status() {
       rollDay();
-      return { used: usage.used, perDay, limited: usage.limited || usage.used >= perDay, blocked, queued: queue.length };
+      return { used: usage.used, perDay, limited: usage.limited || usage.used >= perDay, blocked: blocked2, queued: queue.length };
     }
     function schedule(ms) {
       if (timer) return;
@@ -950,12 +950,12 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     function pump() {
       rollDay();
       if (!queue.length) return;
-      if (blocked === "auth") {
+      if (blocked2 === "auth") {
         failAll(new TdError(401, "Invalid API key"));
         return;
       }
       if (usage.limited || usage.used >= perDay) {
-        blocked = "daily";
+        blocked2 = "daily";
         failAll(new TdError("daily", "Daily limit reached"));
         emit();
         return;
@@ -1004,7 +1004,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         if (/day|daily/i.test(msg)) {
           usage.limited = true;
           saveUsage();
-          blocked = "daily";
+          blocked2 = "daily";
           emit();
           job.reject(new TdError("daily", msg));
           failAll(new TdError("daily", msg));
@@ -1016,7 +1016,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         return;
       }
       if (code === 401) {
-        blocked = "auth";
+        blocked2 = "auth";
         emit();
         job.reject(new TdError(401, msg));
         failAll(new TdError(401, msg));
@@ -1683,6 +1683,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     asianEnd: 6 * 60 + 45,
     tinyRangeAtr: 2,
     exhaustedHtfAtr: 1.5,
+    bigCandleAtr: 2,
+    chaseAtr: 1,
     adxMin: 20,
     adxLen: 14,
     deadAtr: 0.5,
@@ -1702,7 +1704,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     dead: "the market was too quiet",
     trend: "the trend was mixed",
     adx: "the trend was too weak (ADX 20 or below)",
-    against: "price broke out against the trend"
+    against: "price broke out against the trend",
+    bigCandle: "the breakout candle was too big (over 2\xD7 the 15m ATR)",
+    chased: "price had already run too far past the range (over 1\xD7 the 15m ATR)"
   };
   function rsi(closes, n = 14) {
     const out = new Array(closes.length).fill(null);
@@ -1905,10 +1909,21 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         skip("adx");
         continue;
       }
-      if (dir > 0 && b.close >= r.hi + buffer) {
+      const longOk = dir > 0 && b.close >= r.hi + buffer, shortOk = dir < 0 && b.close <= r.lo - buffer;
+      if (longOk || shortOk) {
+        if (b.high - b.low > S.bigCandleAtr * atrs[i]) {
+          skip("bigCandle");
+          continue;
+        }
+        if ((longOk ? b.close - (r.hi + buffer) : r.lo - buffer - b.close) > S.chaseAtr * atrs[i]) {
+          skip("chased");
+          continue;
+        }
+      }
+      if (longOk) {
         signal[i] = 1;
         plan[i] = { stop: r.lo, split: true };
-      } else if (dir < 0 && b.close <= r.lo - buffer) {
+      } else if (shortOk) {
         signal[i] = -1;
         plan[i] = { stop: r.hi, split: true };
       } else if (dir > 0 && b.close <= r.lo - buffer || dir < 0 && b.close >= r.hi + buffer) skip("against");
@@ -1967,10 +1982,10 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       split: true,
       needsHtf: true,
       tf: "15m",
-      text: "Records the high and low from 00:00 to 06:45 UTC (the quiet Asian session). From 07:00 to 15:00 UTC it buys when a 15m candle closes at least 2 spreads ($0.50 on gold) above the Asian high, or sells below the Asian low, if the 4H trend agrees and 4H ADX is above 20. Skips tiny or already-stretched ranges. One trade a day. Stop on the other side of the range; closes by 20:30 UTC."
+      text: "Records the high and low from 00:00 to 06:45 UTC (the quiet Asian session). From 07:00 to 15:00 UTC it buys when a 15m candle closes at least 2 spreads ($0.50 on gold) above the Asian high, or sells below the Asian low, if the 4H trend agrees and 4H ADX is above 20. Skips tiny or already-stretched ranges, and does not chase: no entry if the breakout candle is over 2\xD7 the 15m ATR or closes more than 1\xD7 ATR past the level. One trade a day (so never again after a stop-out). Stop on the other side of the range; closes by 20:30 UTC."
     }
   };
-  var SESSION_TEXT = "Each trade is split in half: the first half takes profit at 1\xD7 the risk and the stop moves to breakeven, the second aims for 2\xD7. Closes by 20:00 UTC on Fridays. If the day's losses reach 2.5% it closes everything and stops until the next day.";
+  var SESSION_TEXT = "Each trade is split in half: the first half takes profit at 1\xD7 the risk and the stop moves to breakeven, the second aims for 2\xD7. The risk, size, 1R, 2R and breakeven all include the spread and slippage, so 1R really pays 1% after costs and a stop-out costs about 1%. Closes by 20:00 UTC on Fridays. If the day's losses reach 2.5% it closes everything and stops until the next day.";
   var TF_SEC = { "5m": 300, "15m": 900, "1h": 3600, "4h": 14400 };
   var PULLBACK = { touch: 0.25, lookback: 3, swing: 10, swingPad: 0.1, maxStopAtr: 3, rr: 2, rejectTop: 0.6, htfMult: 4 };
   function higherTf(bars, bucketSec) {
@@ -2092,6 +2107,9 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   }
   var half = (sym) => (sym.spread || 0) / 2;
   var fill = (sym, mid, side) => mid + side * half(sym);
+  var COSTS = { slipSpreads: 0.4, commissionPerLot: 0 };
+  var slip = (sym) => COSTS.slipSpreads * (sym.spread || 0);
+  var commPerUnit = (sym) => COSTS.commissionPerLot / (sym.assetClass === "stock" ? 1 : sym.contractSize || 1);
   function openPnl(acct, sym, mid, q2usd) {
     const p = acct.position;
     if (!p) return 0;
@@ -2100,7 +2118,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
   }
   function closePosition(acct, sym, exitPrice, time, reason, q2usd) {
     const p = acct.position;
-    const part = (exitPrice - p.entry) * p.dir * p.units * q2usd;
+    const part = ((exitPrice - p.entry) * p.dir - commPerUnit(sym)) * p.units * q2usd;
     acct.balance += part;
     const pnl = part + (p.realized || 0);
     acct.trades.push({
@@ -2126,7 +2144,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const p = acct.position;
     const exit = roundTick(fill(sym, price, -p.dir), sym);
     if (p.halfUnits > 0) {
-      const pnl = (exit - p.entry) * p.dir * p.halfUnits * q2usd;
+      const pnl = ((exit - p.entry) * p.dir - commPerUnit(sym)) * p.halfUnits * q2usd;
       acct.balance += pnl;
       p.realized = (p.realized || 0) + pnl;
       p.units -= p.halfUnits;
@@ -2134,7 +2152,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     p.tp1Done = true;
     p.tp1Fill = exit;
-    p.stop = p.entry;
+    p.stop = p.costAware ? roundTick(p.entry + p.dir * p.exitCost, sym) : p.entry;
   }
   function openPosition(acct, sym, dir, bars, i, cfg, q2usd, plan = null) {
     const b = bars[i];
@@ -2144,11 +2162,15 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const want = plan?.stop != null ? (entry - plan.stop) * dir : STRATEGY.atrMult * a;
     const dist = Math.max(want, 10 * (sym.spread || 0));
     const stop = roundTick(entry - dir * dist, sym);
-    const target = plan ? roundTick(entry + dir * PULLBACK.rr * dist, sym) : null;
-    const tp1 = plan?.split ? roundTick(entry + dir * dist, sym) : null;
     if ((entry - stop) * dir <= 0) return null;
+    const costAware = !!plan?.split;
+    const exitCost = costAware ? half(sym) + slip(sym) + commPerUnit(sym) : 0;
+    const limitCost = costAware ? half(sym) + commPerUnit(sym) : 0;
+    const R = (entry - stop) * dir + exitCost;
+    const target = plan ? roundTick(entry + dir * (costAware ? 2 * R + limitCost : PULLBACK.rr * dist), sym) : null;
+    const tp1 = plan?.split ? roundTick(entry + dir * (R + limitCost), sym) : null;
     const size = sizePosition(
-      { side: dir > 0 ? "long" : "short", entry, stop, target: entry },
+      { side: dir > 0 ? "long" : "short", entry, stop: entry - dir * R, target: entry },
       sym,
       { account: acct.balance, riskPct: cfg.riskPct },
       q2usd
@@ -2170,6 +2192,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       halfUnits,
       units: size.units,
       qtyLabel: size.qtyLabel,
+      costAware,
+      exitCost,
       riskUSD: size.riskUSD,
       entryTime: b.time,
       entryIndexTime: b.time
@@ -2204,7 +2228,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     const hit = p.dir > 0 ? b.low <= p.stop : b.high >= p.stop;
     if (hit) {
       const mid = p.dir > 0 ? Math.min(p.stop, b.open) : Math.max(p.stop, b.open);
-      closePosition(acct, sym, roundTick(fill(sym, mid, -p.dir), sym), b.time, "stop", q2usd);
+      closePosition(acct, sym, roundTick(fill(sym, mid, -p.dir) - p.dir * slip(sym), sym), b.time, "stop", q2usd);
       return true;
     }
     if (p.target != null && (p.tp1 == null || p.tp1Done) && (p.dir > 0 ? b.high >= p.target : b.low <= p.target)) {
@@ -2213,6 +2237,11 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       return true;
     }
     return false;
+  }
+  function blocked(ind, sig, events) {
+    const who = sig && ind.blockDir ? ind.blockDir(sig) : null;
+    if (who) events.push({ type: "blocked", dir: sig, who });
+    return !!who;
   }
   function stepBar(acct, sym, bars, i, ind, cfg, q2usd) {
     const events = [];
@@ -2244,7 +2273,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       }
       if (acct.killed) return events;
       const sig2 = ind.signal[i];
-      if (sig2 && !acct.position && !(rules.onePerDay && acct.lastEntryDay === utcDay2(b.time)) && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) {
+      if (sig2 && !acct.position && !(rules.onePerDay && acct.lastEntryDay === utcDay2(b.time)) && !blocked(ind, sig2, events) && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) {
         acct.lastEntryDay = utcDay2(b.time);
         events.push({ type: "entry", position: { ...acct.position } });
       }
@@ -2257,7 +2286,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         events.push({ type: "exit", trade: acct.trades[acct.trades.length - 1] });
       }
       const sig2 = ind.signal[i];
-      if (sig2 && !acct.position && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) events.push({ type: "entry", position: { ...acct.position } });
+      if (sig2 && !acct.position && !blocked(ind, sig2, events) && openPosition(acct, sym, sig2, bars, i, cfg, q2usd, ind.plan[i])) events.push({ type: "entry", position: { ...acct.position } });
       return events;
     }
     const sig = crossAt(ind, i);
@@ -2266,7 +2295,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       closePosition(acct, sym, roundTick(fill(sym, b.close, -acct.position.dir), sym), b.time, "signal", q2usd);
       events.push({ type: "exit", trade: acct.trades[acct.trades.length - 1] });
     }
-    if (!acct.position && openPosition(acct, sym, sig, bars, i, cfg, q2usd)) events.push({ type: "entry", position: { ...acct.position } });
+    if (!acct.position && !blocked(ind, sig, events) && openPosition(acct, sym, sig, bars, i, cfg, q2usd)) events.push({ type: "entry", position: { ...acct.position } });
     return events;
   }
   function explainWaiting(bars, sym, cfg, position, tfSec, htf = null, acct = null) {
@@ -2399,7 +2428,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     return null;
   }
-  function createBot({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null, id = "main", cfg = null }) {
+  function createBot({ provider, storage = typeof localStorage !== "undefined" ? localStorage : null, id = "main", cfg = null, peers = () => [] }) {
     const KEY3 = keyFor(id);
     let state = load(storage, KEY3) || { cfg: { ...DEFAULT_BOT, ...cfg || {} }, enabled: false, acct: newAccount(DEFAULT_BOT.startBalance), lastTime: null, log: [] };
     if (!Array.isArray(state.alerts)) state.alerts = [];
@@ -2476,9 +2505,13 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
       const tfSec = provider.listTimeframes?.().find((t) => t.id === state.cfg.tf)?.sec;
       const ind = indicatorsFor(tb, state.cfg.strategy, tfSec, needsHtf() && htf ? tradableBars(htf, s) : null, s, { trendTf: state.cfg.trendTf });
       ind.tfSec = tfSec;
+      ind.blockDir = (dir) => peers().find((o) => o.id !== id && o.cfg.symbol === state.cfg.symbol && o.position && o.position.dir === -dir)?.label || null;
       let n = 0;
       for (let i = start2; i < tb.length; i++) {
-        for (const ev of stepBar(state.acct, s, tb, i, ind, state.cfg, q)) alert(ev, tb[i].time);
+        for (const ev of stepBar(state.acct, s, tb, i, ind, state.cfg, q)) {
+          if (ev.type === "blocked") note(`Skipped a ${ev.dir > 0 ? "BUY" : "SELL"}: ${ev.who} already has the opposite trade open on this market`, tb[i].time);
+          else alert(ev, tb[i].time);
+        }
         state.lastTime = tb[i].time;
         n++;
       }
@@ -2712,7 +2745,8 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
     }
     const fresh = !Array.isArray(ids) || !ids.length;
     if (fresh) ids = ["main"];
-    const bots = ids.map((id) => createBot({ provider, storage, id }));
+    const peers = () => bots;
+    const bots = ids.map((id) => createBot({ provider, storage, id, peers }));
     const listeners = /* @__PURE__ */ new Set();
     const emit = () => {
       for (const fn of listeners) fn();
@@ -2735,7 +2769,7 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid 
         do {
           id = `b${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
         } while (bots.some((x) => x.id === id));
-        const b = createBot({ provider, storage, id, cfg });
+        const b = createBot({ provider, storage, id, cfg, peers });
         bots.push(b);
         watch(b);
         saveList();
